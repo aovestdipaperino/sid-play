@@ -16,6 +16,14 @@ fn harness() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_render"))
 }
 
+/// The harness, kept from fetching the HVSC songlength database so a tune
+/// with no length beside it is measured as it would be offline.
+fn command() -> Command {
+    let mut c = Command::new(harness());
+    c.env("SIDPLAY_NO_DOWNLOAD", "1");
+    c
+}
+
 /// Read a mono PCM16 WAV back into samples.
 fn read_wav(path: &Path) -> Vec<i16> {
     let bytes = std::fs::read(path).expect("the harness wrote no output file");
@@ -44,7 +52,7 @@ fn the_harness_renders_an_audible_unclipped_tune() {
             .as_nanos()
     ));
 
-    let status = Command::new(harness())
+    let status = command()
         .arg(&tune)
         .args(["--seconds", "2", "--out"])
         .arg(&out)
@@ -126,7 +134,7 @@ fn an_irq_driven_tune_keeps_taking_interrupts() {
             .as_nanos()
     ));
 
-    let run = Command::new(harness())
+    let run = command()
         .arg(&tune)
         .args(["--seconds", "2", "--out"])
         .arg(&out)
@@ -192,7 +200,7 @@ fn the_loader_resolves_the_container_header() {
             .join("tests")
             .join("fixtures")
             .join(fixture);
-        let out = Command::new(harness())
+        let out = command()
             .args(["--probe"])
             .arg(&tune)
             .output()
@@ -220,7 +228,7 @@ fn the_loader_refuses_a_block_that_cannot_be_placed() {
     bytes[8..10].copy_from_slice(&0x0052u16.to_be_bytes());
     std::fs::write(&dir, &bytes).unwrap();
 
-    let out = Command::new(harness())
+    let out = command()
         .args(["--probe"])
         .arg(&dir)
         .output()
@@ -241,7 +249,7 @@ fn poweron_file_overrides_the_built_in_image() {
     let image = dir.join("image.bin");
     std::fs::write(&image, sid_play::poweron::POWERON).unwrap();
     let render = |extra: &[&std::ffi::OsStr], out: &Path| {
-        let status = Command::new(harness())
+        let status = command()
             .arg(&fixture)
             .args(["--seconds", "1", "--out"])
             .arg(out)
@@ -261,7 +269,7 @@ fn poweron_file_overrides_the_built_in_image() {
         "loading the built-in image from a file changed the render"
     );
     std::fs::write(&image, [0u8; 10]).unwrap();
-    let status = Command::new(harness())
+    let status = command()
         .arg(&fixture)
         .args(["--seconds", "1", "--poweron"])
         .arg(&image)
@@ -281,7 +289,7 @@ fn audio_sink_without_the_feature_says_how_to_get_it() {
         .join("tests")
         .join("fixtures")
         .join("scale.sid");
-    let out = Command::new(harness())
+    let out = command()
         .arg(&tune)
         .args(["--seconds", "1", "--sink", "audio"])
         .output()
@@ -369,7 +377,7 @@ fn render_built(name: &str, bytes: &[u8], seconds: &str, extra: &[&str]) -> Summ
     let tune = dir.join("tune.sid");
     let out = dir.join("out.wav");
     std::fs::write(&tune, bytes).unwrap();
-    let run = Command::new(harness())
+    let run = command()
         .arg(&tune)
         .args(["--seconds", seconds])
         .args(extra)
@@ -486,7 +494,7 @@ fn an_unknown_sink_is_refused() {
         .join("tests")
         .join("fixtures")
         .join("scale.sid");
-    let out = Command::new(harness())
+    let out = command()
         .arg(&tune)
         .args(["--seconds", "1", "--sink", "speaker"])
         .output()
@@ -769,7 +777,7 @@ fn the_loader_accepts_the_shortest_complete_files() {
         std::fs::create_dir_all(&dir).unwrap();
         let tune = dir.join("tune.sid");
         std::fs::write(&tune, bytes).unwrap();
-        let out = Command::new(harness())
+        let out = command()
             .arg("--probe")
             .arg(&tune)
             .output()
@@ -835,7 +843,7 @@ fn render_samples(name: &str, bytes: &[u8], database: Option<&str>, extra: &[&st
     if let Some(db) = database {
         std::fs::write(root.join("DOCUMENTS").join("Songlengths.md5"), db).unwrap();
     }
-    let run = Command::new(harness())
+    let run = command()
         .arg(&tune)
         .args(extra)
         .arg("--out")
@@ -900,7 +908,7 @@ fn a_named_database_is_used_and_seconds_overrides_it() {
 
 #[test]
 fn a_missing_named_database_is_an_error() {
-    let out = Command::new(harness())
+    let out = command()
         .arg(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests")

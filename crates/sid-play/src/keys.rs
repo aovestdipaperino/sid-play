@@ -1,5 +1,6 @@
-//! Keyboard control while a tune plays live: the up and right arrows raise the
-//! volume, down and left lower it, and q, Esc or Ctrl-C stop the tune.
+//! Keyboard control while a tune plays live: up and down change the volume,
+//! left and right move to the previous and next song, space pauses and
+//! resumes, and q, Esc or Ctrl-C stop the tune.
 //!
 //! Reading single key presses needs the terminal in raw mode, which also stops
 //! Ctrl-C from raising a signal; that is why Ctrl-C is handled here as a key.
@@ -17,6 +18,10 @@ use crossterm::terminal;
 pub enum Command {
     Louder,
     Quieter,
+    /// Back to the start of the song, or to the song before (see `run`).
+    Previous,
+    Next,
+    Pause,
     Stop,
 }
 
@@ -41,8 +46,11 @@ impl Keys {
                 continue;
             }
             let command = match key.code {
-                KeyCode::Up | KeyCode::Right => Command::Louder,
-                KeyCode::Down | KeyCode::Left => Command::Quieter,
+                KeyCode::Up => Command::Louder,
+                KeyCode::Down => Command::Quieter,
+                KeyCode::Left => Command::Previous,
+                KeyCode::Right => Command::Next,
+                KeyCode::Char(' ') => Command::Pause,
                 KeyCode::Char('q' | 'Q') | KeyCode::Esc => Command::Stop,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     Command::Stop

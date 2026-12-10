@@ -25,7 +25,8 @@
 use mos6510::{Bus, Cpu};
 use mos6581::{Model, Sid};
 use sid_play::display::Length;
-use sid_play::sink::{SampleFormat, Sink, Volume, WavSink, WavSpec};
+use sid_play::looping::{Ending, Recorder};
+use sid_play::sink::{SampleFormat, Sink, Transport, WavSink, WavSpec};
 use sid_play::songlength;
 use sid_play::winamp::{Regs, TuneInfo, Window};
 
@@ -38,6 +39,8 @@ use std::fmt;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const RATE: f64 = 44_100.0;
 
@@ -46,6 +49,14 @@ const RATE: f64 = 44_100.0;
 const SILENCE_SECONDS: f64 = 3.0;
 /// ...or this long if it never made one.
 const NEVER_HEARD_SECONDS: f64 = 10.0;
+/// A tune that ends at a set point, rather than on silence, fades out over
+/// its last this many seconds, unless `--fade` says otherwise. An excerpt cut
+/// with `--seconds` is left exact unless `--fade` is given.
+const FADE_SECONDS: f64 = 2.0;
+/// Further into a song than this, the previous-song key goes back to the
+/// start of the song instead.
+#[cfg_attr(not(feature = "playback"), allow(dead_code))]
+const RESTART_AFTER_SECONDS: f64 = 3.0;
 /// The quietest sample peak that still counts as sound: about -54 dBFS.
 const SILENCE_LEVEL: f32 = 0.002;
 /// The longest an unknown-length tune renders to a WAV file; most loop
@@ -393,6 +404,7 @@ struct Psid {
 }
 
 /// A container resolved into something that can be placed in memory.
+#[derive(Clone)]
 struct Loaded {
     load: u16,
     init: u16,
@@ -839,6 +851,10 @@ struct Machine {
     /// Where the tune's own block landed, so a read can be judged inside
     /// or outside it.
     block: Cell<(u16, u16)>,
+    /// Cycles run, counted by the harness; the loop recorder's clock.
+    clock: u64,
+    /// Set only while measuring a tune's loop: every chip write goes to it.
+    recorder: Option<Recorder>,
 }
 
 impl Machine {
@@ -858,6 +874,8 @@ impl Machine {
             play_reads: RefCell::new(BTreeMap::new()),
             running: Cell::new(false),
             block: Cell::new((0, 0)),
+            clock: 0,
+            recorder: None,
         }
     }
 }
@@ -905,6 +923,9 @@ impl Machine {
                     } else {
                         self.sid_oob_writes.set(self.sid_oob_writes.get() + 1);
                     }
+                }
+                if let Some(recorder) = self.recorder.as_mut() {
+                    recorder.note(reg as u8, value);
                 }
                 self.sid.write(reg, value);
             }
@@ -1078,18 +1099,18 @@ where
 
 /// The live sink, and a handle on its volume.
 #[cfg(feature = "playback")]
-fn open_audio() -> Result<(DynSink, Volume), Box<dyn Error>> {
+fn open_audio() -> Result<(DynSink, Transport), Box<dyn Error>> {
     let sink = sid_play::sink::AudioSink::open(RATE as u32)?;
-    let volume = sink.volume();
-    Ok((Box::new(BoxErr(sink)), volume))
+    let transport = sink.transport();
+    Ok((Box::new(BoxErr(sink)), transport))
 }
 
 #[cfg(not(feature = "playback"))]
-fn open_audio() -> Result<(DynSink, Volume), Box<dyn Error>> {
+fn open_audio() -> Result<(DynSink, Transport), Box<dyn Error>> {
     Err("this build has no audio output; rebuild with --features playback".into())
 }
 
-const USAGE: &str = "usage: render tune.sid [--subsong N] [--seconds S] [--songlengths FILE] [--ntsc] [--probe] [--poweron FILE] [--sink wav|audio] [--out file.wav] [--quiet]";
+const USAGE: &str = "usage: render tune.sid [--subsong N] [--seconds S] [--songlengths FILE] [--ntsc] [--probe] [--poweron FILE] [--sink wav|audio] [--out file.wav] [--measure] [--fade S] [--download-lengths|--no-download-lengths] [--quiet]";
 
 /// The chip's writable registers as last written.
 fn chip_regs(machine: &Machine) -> Regs {
@@ -1107,12 +1128,21 @@ struct Options {
     songlengths: Option<PathBuf>,
     /// No progress bar or spectrum, even on a terminal.
     quiet: bool,
+    /// Never fetch the HVSC songlength database; use only what is on disk.
+    no_download: bool,
+    /// Fetch or refresh it without asking.
+    download: bool,
     ntsc: bool,
     sink: SinkKind,
     /// Only read by the WAV sink.
     out: PathBuf,
     /// Report the resolved header and stop, without rendering.
     probe: bool,
+    /// Find where the tune starts over, report it and stop.
+    measure: bool,
+    /// Seconds to fade out over before a set end; 0 for none. Unset means
+    /// `FADE_SECONDS`, or none for a `--seconds` excerpt.
+    fade: Option<f64>,
     /// Record where the tune executes. Inert unless asked for.
     trace: bool,
     /// A 1024-byte file replacing the built-in power-on RAM image.
@@ -1126,10 +1156,14 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         seconds: None,
         songlengths: None,
         quiet: false,
+        no_download: false,
+        download: false,
         ntsc: false,
         sink: SinkKind::Wav,
         out: PathBuf::from("out.wav"),
         probe: false,
+        measure: false,
+        fade: None,
         trace: false,
         poweron: None,
     };
@@ -1150,6 +1184,8 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
                 ));
             }
             "--quiet" => o.quiet = true,
+            "--no-download-lengths" => o.no_download = true,
+            "--download-lengths" => o.download = true,
             "--sink" => {
                 o.sink = match args.next().ok_or("--sink needs a value")?.as_str() {
                     "wav" => SinkKind::Wav,
@@ -1160,6 +1196,14 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--out" => o.out = PathBuf::from(args.next().ok_or("--out needs a value")?),
             "--ntsc" => o.ntsc = true,
             "--probe" => o.probe = true,
+            "--measure" => o.measure = true,
+            "--fade" => {
+                let v: f64 = args.next().ok_or("--fade needs a value")?.parse()?;
+                o.fade = Some(v);
+                if v.is_nan() || v < 0.0 {
+                    return Err("--fade needs a length in seconds, 0 or more".into());
+                }
+            }
             "--trace" => o.trace = true,
             "--poweron" => {
                 o.poweron = Some(PathBuf::from(args.next().ok_or("--poweron needs a value")?));
@@ -1328,6 +1372,9 @@ struct Harness {
     irqs: u64,
     frames: u64,
     audio: Vec<f32>,
+    /// False while measuring a loop: nothing is listening, so the chip's
+    /// output is not rendered, which is most of the cost of a cycle.
+    render: bool,
     /// `--trace` only.
     trace: Trace,
 }
@@ -1356,6 +1403,7 @@ impl Harness {
             irqs: 0,
             frames: 0,
             audio: Vec::with_capacity(4096),
+            render: true,
             trace: Trace {
                 enabled: tracing,
                 ..Trace::new()
@@ -1425,6 +1473,12 @@ impl Harness {
                 }
                 cpu.jump(self.stubs.play);
                 self.frames += 1;
+                // The state the last play call left, just before the next.
+                let mut m = self.machine.borrow_mut();
+                let now = m.clock;
+                if let Some(recorder) = m.recorder.as_mut() {
+                    recorder.snapshot(now);
+                }
             }
             // The harness, not the CIA, drives the player here; release any
             // level latched from the last init cycle.
@@ -1443,33 +1497,330 @@ impl Harness {
             self.irqs += 1;
         }
         cpu.tick(&mut self.bus);
-        self.machine
-            .borrow_mut()
-            .sid
-            .render_cycles(1, &mut self.audio);
+        let mut m = self.machine.borrow_mut();
+        m.clock += 1;
+        if self.render {
+            m.sid.render_cycles(1, &mut self.audio);
+        }
     }
 }
 
-/// The tune's length from an HVSC songlength database, in seconds. A database
-/// named on the command line has to be readable; one found by looking above the
-/// tune is used only if it can be read.
-fn song_length(
-    named: Option<&std::path::Path>,
-    tune: &std::path::Path,
-    bytes: &[u8],
-    song: u8,
-) -> Result<Option<f64>, Box<dyn Error>> {
-    let database = match named {
-        Some(p) => {
-            std::fs::read(p).map_err(|e| format!("cannot read songlengths {}: {e}", p.display()))?
+/// The longest a tune is run looking for how it ends, in emulated seconds.
+/// Long enough for the third time through a 25-minute tune.
+const LOOP_SCAN_SECONDS: f64 = 60.0 * 60.0;
+/// How often, in emulated seconds, the recording is checked.
+const LOOP_CHECK_SECONDS: f64 = 10.0;
+
+/// Everything needed to start a private copy of the tune.
+#[derive(Clone)]
+struct TuneSetup {
+    model: Model,
+    image: [u8; 0x400],
+    loaded: Loaded,
+    pal: bool,
+    stubs: Stubs,
+}
+
+/// How the tune ends, found by running a private copy of it flat out without
+/// rendering any audio and watching the notes it plays (see
+/// [`sid_play::looping`]). The scan stops as soon as the recording shows an
+/// answer, including that the tune went quiet or is stuck on a riff; `None`
+/// if it shows none within `LOOP_SCAN_SECONDS`.
+fn measure_loop(tune: &TuneSetup, cancel: &AtomicBool) -> Option<Ending> {
+    let machine = setup(tune.model, &tune.image, &tune.loaded, tune.pal, tune.stubs);
+    let clock_hz = tune.model.clock_hz();
+    let frame = if tune.pal {
+        PAL_FRAME_CYCLES
+    } else {
+        NTSC_FRAME_CYCLES
+    };
+    machine.borrow_mut().recorder = Some(Recorder::new(clock_hz));
+    let (mut cpu, mut harness) = start(
+        &machine,
+        tune.stubs,
+        tune.pal,
+        tune.loaded.cia_clock,
+        tune.loaded.song,
+    );
+    harness.render = false;
+    // A tune with a play address is snapshotted at each call (see
+    // `Harness::cycle`); one that drives itself, once a frame.
+    let by_frame = !harness.frame_clock;
+    let check = (LOOP_CHECK_SECONDS * clock_hz) as u64;
+    let limit = (LOOP_SCAN_SECONDS * clock_hz) as u64;
+    let mut next_check = check;
+    let mut next_frame = frame;
+    loop {
+        harness.cycle(&mut cpu);
+        let mut m = machine.borrow_mut();
+        let now = m.clock;
+        if by_frame && now >= next_frame {
+            next_frame += frame;
+            if let Some(recorder) = m.recorder.as_mut() {
+                recorder.snapshot(now);
+            }
         }
-        None => match songlength::find_database(tune).and_then(|p| std::fs::read(p).ok()) {
-            Some(d) => d,
-            None => return Ok(None),
+        if now < next_check {
+            continue;
+        }
+        if now >= limit || cpu.jammed() || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        next_check += check;
+        if let Some(found) = m.recorder.as_ref().and_then(Recorder::find_length) {
+            return Some(found);
+        }
+    }
+}
+
+/// A loop scan running on its own thread for live playback. Dropping it, as
+/// moving to another song does, stops the scan at its next check.
+struct LoopScan {
+    found: std::sync::mpsc::Receiver<Option<f64>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl LoopScan {
+    fn spawn(tune: TuneSetup) -> Self {
+        let (tx, found) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            // The receiver is gone if the song was left first.
+            let _ = tx.send(measure_loop(&tune, &flag).and_then(Ending::seconds));
+        });
+        Self { found, cancel }
+    }
+}
+
+impl Drop for LoopScan {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What stays the same from one song of the file to the next.
+struct Tune<'a> {
+    psid: &'a Psid,
+    bytes: &'a [u8],
+    model: Model,
+    image: [u8; 0x400],
+    pal: bool,
+    opts: &'a Options,
+    /// The HVSC songlength database, if one was found.
+    songlengths: Option<&'a str>,
+    md5: String,
+}
+
+/// One song, set up and ready to play.
+struct Song {
+    loaded: Loaded,
+    machine: Rc<RefCell<Machine>>,
+    cpu: Cpu,
+    harness: Harness,
+    length: Length,
+    /// Set while a live loop scan is still looking for the length.
+    scan: Option<LoopScan>,
+}
+
+/// Set up song `wanted` (0-based; `None` for the file's own start song) and
+/// decide how long it plays: what the caller asked for, else what the
+/// database says, else until it falls silent. A song of unknown length
+/// usually loops, and a private copy run flat out finds where. A WAV render
+/// waits for the answer, which comes faster than the render would; live
+/// playback starts at once and takes the length when it arrives.
+fn begin_song(tune: &Tune, wanted: Option<u8>) -> Result<Song, Box<dyn Error>> {
+    let opts = tune.opts;
+    let loaded = resolve(tune.psid, tune.bytes, wanted)?;
+    let stubs = place_stubs(loaded.load, loaded.data.len()).ok_or(
+        "the tune's block occupies every free page, leaving nowhere for the harness's call stubs",
+    )?;
+    let machine = setup(tune.model, &tune.image, &loaded, tune.pal, stubs);
+    if opts.trace {
+        machine.borrow().trace.set(true);
+    }
+    let (cpu, harness) = start(&machine, stubs, tune.pal, loaded.cia_clock, loaded.song);
+
+    let mut length = match opts.seconds {
+        Some(s) => Length::Known(s),
+        None => match tune
+            .songlengths
+            .and_then(|db| songlength::lookup(db, &tune.md5, loaded.song))
+        {
+            Some(s) => Length::Known(s),
+            None => Length::UntilSilence(match opts.sink {
+                SinkKind::Wav => Some(MAX_WAV_SECONDS),
+                SinkKind::Audio => None,
+            }),
         },
     };
-    let text = String::from_utf8_lossy(&database);
-    Ok(songlength::lookup(&text, &songlength::md5_hex(bytes), song))
+    let mut scan = None;
+    if matches!(length, Length::UntilSilence(_)) {
+        let setup = TuneSetup {
+            model: tune.model,
+            image: tune.image,
+            loaded: loaded.clone(),
+            pal: tune.pal,
+            stubs,
+        };
+        match opts.sink {
+            SinkKind::Wav => {
+                if let Some(s) =
+                    measure_loop(&setup, &AtomicBool::new(false)).and_then(Ending::seconds)
+                {
+                    length = Length::Known(s);
+                }
+            }
+            SinkKind::Audio => scan = Some(LoopScan::spawn(setup)),
+        }
+    }
+    Ok(Song {
+        loaded,
+        machine,
+        cpu,
+        harness,
+        length,
+        scan,
+    })
+}
+
+/// Where HVSC publishes its songlength database.
+const HVSC_SONGLENGTHS_URL: &str =
+    "https://www.hvsc.c64.org/download/C64Music/DOCUMENTS/Songlengths.md5";
+/// How old the downloaded copy may get before it is fetched again. HVSC
+/// releases about twice a year.
+const SONGLENGTHS_REFRESH_DAYS: u64 = 120;
+
+/// The text of the HVSC songlength database to take lengths from. In order:
+/// the one named on the command line, which has to be readable; one in a
+/// `DOCUMENTS` directory above the tune, as in an HVSC download; else a copy
+/// kept in the user's cache directory, fetched from HVSC as `download` says.
+/// The database carries no licence, so each user downloads it rather than the
+/// player shipping it.
+fn songlength_database(
+    named: Option<&std::path::Path>,
+    tune: &std::path::Path,
+    download: Download,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    if let Some(p) = named {
+        let bytes = std::fs::read(p)
+            .map_err(|e| format!("cannot read songlengths {}: {e}", p.display()))?;
+        return Ok(Some(text(bytes)));
+    }
+    if let Some(bytes) = songlength::find_database(tune).and_then(|p| std::fs::read(p).ok()) {
+        return Ok(Some(text(bytes)));
+    }
+    Ok(cached_songlengths(download)
+        .and_then(|p| std::fs::read(p).ok())
+        .map(text))
+}
+
+/// Whether the HVSC database may be fetched when the cached copy is missing
+/// or old.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Download {
+    /// Not at all (`--no-download-lengths`, `SIDPLAY_NO_DOWNLOAD`, or no one
+    /// at a terminal to ask).
+    Never,
+    /// As the listener answered at the terminal, asked the first time only.
+    Ask,
+    /// Without asking (`--download-lengths`).
+    Yes,
+}
+
+/// Ask at the terminal whether to fetch the database, once: the answer is
+/// kept in `answer_file`, and a yes then covers later refreshes too.
+fn ask_to_download(answer_file: &std::path::Path) -> bool {
+    use std::io::Write;
+    match std::fs::read_to_string(answer_file)
+        .as_deref()
+        .map(str::trim)
+    {
+        Ok("yes") => return true,
+        Ok("no") => return false,
+        _ => {}
+    }
+    eprint!(
+        "No HVSC song length database found. Fetch it now (about 5 MB, from hvsc.c64.org) \
+         and keep it up to date? [Y/n] "
+    );
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    let yes = matches!(answer.trim(), "" | "y" | "Y" | "yes" | "Yes");
+    if let Some(dir) = answer_file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(answer_file, if yes { "yes\n" } else { "no\n" });
+    if !yes {
+        eprintln!(
+            "Not fetched; lengths will be measured instead. This will not ask again; \
+             `--download-lengths` fetches it, and deleting {} asks again.",
+            answer_file.display()
+        );
+    }
+    yes
+}
+
+/// The cached copy of the HVSC database, fetched or refreshed first as
+/// `download` allows. A failed fetch is reported and falls back to an older
+/// copy if there is one.
+fn cached_songlengths(download: Download) -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let dir = env("XDG_CACHE_HOME")
+        .or_else(|| env("LOCALAPPDATA"))
+        .or_else(|| env("HOME").map(|h| h.join(".cache")))?
+        .join("sid-play");
+    let path = dir.join("Songlengths.md5");
+    let age = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    let stale = age.is_none_or(|a| a.as_secs() > SONGLENGTHS_REFRESH_DAYS * 24 * 60 * 60);
+    let fetch = stale
+        && match download {
+            Download::Never => false,
+            Download::Ask => ask_to_download(&dir.join("download-answer")),
+            Download::Yes => true,
+        };
+    if fetch {
+        eprintln!("fetching the HVSC song length database from {HVSC_SONGLENGTHS_URL} ...");
+        if let Err(e) = fetch_songlengths(&dir, &path) {
+            eprintln!("could not fetch it ({e}); lengths will be measured instead");
+        }
+    }
+    path.is_file().then_some(path)
+}
+
+/// Download the database to `path` with the system's `curl`, through a
+/// temporary file so an interrupted fetch never leaves a broken copy.
+fn fetch_songlengths(dir: &std::path::Path, path: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    std::fs::create_dir_all(dir)?;
+    let partial = dir.join("Songlengths.md5.part");
+    let status = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "120", "-o"])
+        .arg(&partial)
+        .arg(HVSC_SONGLENGTHS_URL)
+        .status()
+        .map_err(|e| format!("cannot run curl: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("curl {status}").into());
+    }
+    let head = std::fs::read(&partial)?;
+    if !head.starts_with(b"[Database]") {
+        let _ = std::fs::remove_file(&partial);
+        return Err("the download is not a songlength database".into());
+    }
+    std::fs::rename(&partial, path)?;
+    Ok(())
 }
 
 fn main() -> std::process::ExitCode {
@@ -1486,7 +1837,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let opts = parse_args()?;
-    let Some(path) = opts.tune else {
+    let Some(path) = opts.tune.clone() else {
         return Err(USAGE.into());
     };
 
@@ -1537,60 +1888,124 @@ fn run() -> Result<(), Box<dyn Error>> {
             .map_err(|v: Vec<u8>| format!("--poweron wants 1024 bytes, got {}", v.len()))?,
         None => sid_play::poweron::POWERON,
     };
-    let machine = setup(model, &image, &loaded, pal, stubs);
-    if opts.trace {
-        machine.borrow().trace.set(true);
+    if opts.measure {
+        let started = std::time::Instant::now();
+        let tune = TuneSetup {
+            model,
+            image,
+            loaded: loaded.clone(),
+            pal,
+            stubs,
+        };
+        let took = || started.elapsed().as_secs_f64();
+        match measure_loop(&tune, &AtomicBool::new(false)) {
+            Some(Ending::Loops(s)) => println!(
+                "song {} starts over at {} ({s:.2} s), found in {:.1} s",
+                loaded.song,
+                sid_play::display::clock(s),
+                took()
+            ),
+            Some(Ending::Stops(s)) => println!(
+                "song {} stops at {} ({s:.2} s) and holds, found in {:.1} s",
+                loaded.song,
+                sid_play::display::clock(s),
+                took()
+            ),
+            Some(Ending::Silent) => println!(
+                "song {} goes quiet; the silence check ends it (searched in {:.1} s)",
+                loaded.song,
+                took()
+            ),
+            Some(Ending::Riff) => println!(
+                "song {} is stuck on a riff shorter than a few seconds (searched in {:.1} s)",
+                loaded.song,
+                took()
+            ),
+            None => println!(
+                "song {}: no loop or end found within {} (searched in {:.1} s)",
+                loaded.song,
+                sid_play::display::clock(LOOP_SCAN_SECONDS),
+                took()
+            ),
+        }
+        return Ok(());
     }
-    let (mut cpu, mut harness) = start(&machine, stubs, pal, loaded.cia_clock, loaded.song);
 
-    // How long to play: what the caller asked for, else what the database
-    // says, else until the tune falls silent.
-    let length = match opts.seconds {
-        Some(s) => Length::Known(s),
-        None => match song_length(opts.songlengths.as_deref(), &path, &bytes, loaded.song)? {
-            Some(s) => Length::Known(s),
-            None => Length::UntilSilence(match opts.sink {
-                SinkKind::Wav => Some(MAX_WAV_SECONDS),
-                SinkKind::Audio => None,
-            }),
-        },
+    // Only needed when nothing else sets the length.
+    let database = if opts.seconds.is_none() {
+        let download = if opts.no_download || std::env::var_os("SIDPLAY_NO_DOWNLOAD").is_some() {
+            Download::Never
+        } else if opts.download {
+            Download::Yes
+        } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+            Download::Ask
+        } else {
+            Download::Never
+        };
+        songlength_database(opts.songlengths.as_deref(), &path, download)?
+    } else {
+        None
     };
-    let total = match length {
+    let tune = Tune {
+        psid: &psid,
+        bytes: &bytes,
+        model,
+        image,
+        pal,
+        opts: &opts,
+        songlengths: database.as_deref(),
+        md5: songlength::md5_hex(&bytes),
+    };
+    // Only the song keys of a live build replace the song.
+    #[cfg_attr(not(feature = "playback"), allow(unused_mut))]
+    let Song {
+        mut loaded,
+        mut machine,
+        mut cpu,
+        mut harness,
+        mut length,
+        mut scan,
+    } = begin_song(&tune, opts.subsong)?;
+    let samples_for = |length: Length| match length {
         Length::Known(s) | Length::UntilSilence(Some(s)) => (s * RATE) as usize,
         Length::UntilSilence(None) => usize::MAX,
     };
+    let mut total = samples_for(length);
+    let fade_seconds = opts.fade.unwrap_or(if opts.seconds.is_some() {
+        0.0
+    } else {
+        FADE_SECONDS
+    });
+    let fade = (fade_seconds * RATE) as usize;
     let silence_after = (SILENCE_SECONDS * RATE) as usize;
     let never_heard_after = (NEVER_HEARD_SECONDS * RATE) as usize;
 
+    let title = match (psid.name.as_str(), psid.author.as_str()) {
+        ("", "") => path.file_name().map_or_else(
+            || path.display().to_string(),
+            |f| f.to_string_lossy().into_owned(),
+        ),
+        (name, "") => name.to_owned(),
+        (name, author) => format!("{author} - {name}"),
+    };
+    let info = |loaded: &Loaded| TuneInfo {
+        title: title.clone(),
+        released: psid.released.clone(),
+        song: loaded.song,
+        songs: loaded.songs,
+        pal,
+        sample_rate: RATE as f32,
+    };
     let mut screen = (!opts.quiet && std::io::stderr().is_terminal()).then(|| {
         // Live audio reaches the speaker one ring buffer after it is rendered.
         let delay = match opts.sink {
             SinkKind::Audio => (sid_play::sink::LIVE_BUFFER_SECONDS * RATE) as usize,
             SinkKind::Wav => 0,
         };
-        let title = match (psid.name.as_str(), psid.author.as_str()) {
-            ("", "") => path.file_name().map_or_else(
-                || path.display().to_string(),
-                |f| f.to_string_lossy().into_owned(),
-            ),
-            (name, "") => name.to_owned(),
-            (name, author) => format!("{author} - {name}"),
-        };
-        let window = Window::new(
-            TuneInfo {
-                title,
-                released: psid.released.clone(),
-                song: loaded.song,
-                songs: loaded.songs,
-                pal,
-                sample_rate: RATE as f32,
-            },
-            delay,
-        );
-        (window, delay)
+        (Window::new(info(&loaded), delay), delay)
     });
-    // Only live playback has a volume to turn.
-    let (mut sink, volume): (DynSink, Option<Volume>) = match opts.sink {
+    // Only live playback has a volume to turn, a pause and songs to skip.
+    let (mut sink, transport): (DynSink, Option<Transport>) = match opts.sink {
         SinkKind::Wav => (
             Box::new(BoxErr(WavSink::create(
                 &opts.out,
@@ -1603,24 +2018,28 @@ fn run() -> Result<(), Box<dyn Error>> {
             None,
         ),
         SinkKind::Audio => {
-            let (sink, volume) = open_audio()?;
-            (sink, Some(volume))
+            let (sink, transport) = open_audio()?;
+            (sink, Some(transport))
         }
     };
     // The keys work while the window is up and someone can type at it.
     #[cfg(feature = "playback")]
-    let mut control = match (&volume, &mut screen) {
-        (Some(volume), Some((window, _))) if std::io::stdin().is_terminal() => {
-            window.set_volume(Some(volume.get()));
-            Some((keys::Keys::open()?, volume.clone()))
+    let mut control = match (&transport, &mut screen) {
+        (Some(transport), Some((window, _))) if std::io::stdin().is_terminal() => {
+            window.set_volume(Some(transport.volume().get()));
+            Some((keys::Keys::open()?, transport.clone()))
         }
         _ => None,
     };
     #[cfg(not(feature = "playback"))]
-    let _ = &volume;
+    let _ = (&transport, &info);
 
     let mut written = 0usize;
     let mut cycles = 0u64;
+    // Set when the listener stops the tune: what is still queued is dropped
+    // rather than played out.
+    #[cfg_attr(not(feature = "playback"), allow(unused_mut))]
+    let mut stopped_early = false;
     // Only kept under `--trace`, to report what the render actually sounds like
     // alongside where it went.
     let mut heard: Vec<f32> = Vec::new();
@@ -1628,7 +2047,44 @@ fn run() -> Result<(), Box<dyn Error>> {
     // has been.
     let mut quiet_run = 0usize;
     let mut sounded = false;
-    while written < total {
+    // Live, a file's songs play on one after another, each cross-fading into
+    // the next over the fade-out, until the last one ends.
+    let autoplay = matches!(opts.sink, SinkKind::Audio) && opts.seconds.is_none();
+    let next_song =
+        |loaded: &Loaded| (autoplay && loaded.song < loaded.songs).then(|| loaded.song + 1);
+    // The next song while it fades in, and how many of its samples have been
+    // mixed in so far.
+    let mut incoming: Option<(Song, usize)> = None;
+    // Set when the song falls silent with no known length.
+    let mut song_over = false;
+    loop {
+        if written >= total || song_over {
+            let Some(song) = next_song(&loaded) else {
+                break;
+            };
+            let (next, rendered) = match incoming.take() {
+                Some(started) => started,
+                None => (begin_song(&tune, Some(song - 1))?, 0),
+            };
+            (loaded, machine, cpu, harness, length, scan) = (
+                next.loaded,
+                next.machine,
+                next.cpu,
+                next.harness,
+                next.length,
+                next.scan,
+            );
+            total = samples_for(length);
+            written = rendered;
+            cycles = 0;
+            quiet_run = 0;
+            sounded = false;
+            song_over = false;
+            if let Some((window, _)) = screen.as_mut() {
+                window.continue_song(info(&loaded), rendered);
+            }
+            continue;
+        }
         harness.cycle(&mut cpu);
         cycles += 1;
         if harness.audio.len() < 4096 {
@@ -1636,7 +2092,31 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         // The last block is cut to the length asked for, so a known length is
         // rendered exactly.
-        let block = &harness.audio[..harness.audio.len().min(total - written)];
+        let end = harness.audio.len().min(total.saturating_sub(written));
+        let block = &mut harness.audio[..end];
+        if total != usize::MAX {
+            // Never more than half the render.
+            let fade = fade.min(total / 2);
+            fade_out(block, written, total, fade);
+            // The next song fades in under the fade-out.
+            let fade_from = total - fade;
+            let overlap = (written + block.len()).saturating_sub(fade_from.max(written));
+            if fade > 0
+                && overlap > 0
+                && let Some(song) = next_song(&loaded)
+            {
+                if incoming.is_none() {
+                    incoming = Some((begin_song(&tune, Some(song - 1))?, 0));
+                }
+                if let Some((next, mixed)) = incoming.as_mut() {
+                    let first = block.len() - overlap;
+                    let samples = next_samples(next, overlap);
+                    cross_fade_in(&mut block[first..], &samples, written + first, total, fade);
+                    *mixed += overlap;
+                }
+            }
+        }
+        let block = &*block;
         if opts.trace {
             heard.extend_from_slice(block);
         }
@@ -1660,50 +2140,148 @@ fn run() -> Result<(), Box<dyn Error>> {
             )?;
         }
         #[cfg(feature = "playback")]
-        if let Some((keys, volume)) = control.as_mut() {
+        if let Some((keys, transport)) = control.as_mut() {
             use sid_play::winamp::VOLUME_STEP;
-            let mut stop = false;
-            let mut changed = false;
-            for command in keys.poll()? {
-                match command {
-                    keys::Command::Louder => {
-                        volume.set(volume.get().saturating_add(VOLUME_STEP));
-                        changed = true;
+            // What the keys ask of the render loop, beyond what they change
+            // in place.
+            enum Act {
+                Stop,
+                /// Play this song (1-based) from the top.
+                Play(u8),
+            }
+            let mut act = None;
+            // While paused nothing is rendered: this waits on the keys,
+            // keeping the window up, until a key resumes or moves on.
+            loop {
+                let mut redraw = false;
+                for command in keys.poll()? {
+                    let volume = transport.volume();
+                    match command {
+                        keys::Command::Louder => {
+                            volume.set(volume.get().saturating_add(VOLUME_STEP));
+                            redraw = true;
+                        }
+                        keys::Command::Quieter => {
+                            volume.set(volume.get().saturating_sub(VOLUME_STEP));
+                            redraw = true;
+                        }
+                        keys::Command::Pause => {
+                            transport.set_paused(!transport.is_paused());
+                            redraw = true;
+                        }
+                        // As on a CD player: more than a few seconds in, back
+                        // goes to the start of this song; nearer the start, to
+                        // the song before.
+                        keys::Command::Previous => {
+                            let heard = written.saturating_sub(screen.as_ref().map_or(0, |s| s.1));
+                            act = Some(Act::Play(
+                                if heard as f64 / RATE > RESTART_AFTER_SECONDS || loaded.song <= 1 {
+                                    loaded.song
+                                } else {
+                                    loaded.song - 1
+                                },
+                            ));
+                        }
+                        // Past the last song, round to the first.
+                        keys::Command::Next if loaded.songs > 1 => {
+                            act = Some(Act::Play(if loaded.song < loaded.songs {
+                                loaded.song + 1
+                            } else {
+                                1
+                            }));
+                        }
+                        keys::Command::Next => {}
+                        keys::Command::Stop => act = Some(Act::Stop),
                     }
-                    keys::Command::Quieter => {
-                        volume.set(volume.get().saturating_sub(VOLUME_STEP));
-                        changed = true;
-                    }
-                    keys::Command::Stop => stop = true,
                 }
+                if let Some((window, delay)) = screen.as_mut() {
+                    window.set_volume(Some(transport.volume().get()));
+                    window.set_paused(transport.is_paused());
+                    window.draw(
+                        written.saturating_sub(*delay) as f64 / RATE,
+                        length,
+                        false,
+                        redraw,
+                    )?;
+                }
+                if act.is_some() || !transport.is_paused() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            if changed && let Some((window, delay)) = screen.as_mut() {
-                window.set_volume(Some(volume.get()));
-                window.draw(
-                    written.saturating_sub(*delay) as f64 / RATE,
-                    length,
-                    false,
-                    true,
-                )?;
-            }
-            if stop {
-                break;
+            match act {
+                Some(Act::Stop) => {
+                    stopped_early = true;
+                    break;
+                }
+                Some(Act::Play(song)) => {
+                    // What is queued belongs to the song being left.
+                    transport.clear();
+                    transport.set_paused(false);
+                    incoming = None;
+                    song_over = false;
+                    let next = begin_song(&tune, Some(song - 1))?;
+                    (loaded, machine, cpu, harness, length, scan) = (
+                        next.loaded,
+                        next.machine,
+                        next.cpu,
+                        next.harness,
+                        next.length,
+                        next.scan,
+                    );
+                    total = samples_for(length);
+                    written = 0;
+                    cycles = 0;
+                    quiet_run = 0;
+                    sounded = false;
+                    heard.clear();
+                    if let Some((window, _)) = screen.as_mut() {
+                        window.set_paused(false);
+                        window.change_song(info(&loaded));
+                    }
+                    continue;
+                }
+                None => {}
             }
         }
         harness.audio.clear();
+        let measured = scan.as_ref().map(|scan| scan.found.try_recv());
+        match measured {
+            Some(Ok(found)) => {
+                scan = None;
+                if let Some(s) = found {
+                    length = Length::Known(s);
+                    // A length found after its fade should have begun fades
+                    // out from here instead of cutting the tune off.
+                    total = samples_for(length).max(written + fade);
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => scan = None,
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
+        }
         if matches!(length, Length::UntilSilence(_))
             && ((sounded && quiet_run >= silence_after)
                 || (!sounded && written >= never_heard_after))
         {
-            break;
+            song_over = true;
         }
     }
-    sink.finish()?;
+    // A stop drops the queued audio along with the device; otherwise it all
+    // plays out first.
+    let heard_until = if stopped_early {
+        drop(sink);
+        screen
+            .as_ref()
+            .map_or(written, |(_, delay)| written.saturating_sub(*delay))
+    } else {
+        sink.finish()?;
+        written
+    };
     // Back to a normal terminal before the last frame and the summary.
     #[cfg(feature = "playback")]
     drop(control);
     if let Some((screen, _)) = screen.as_mut() {
-        screen.draw(written as f64 / RATE, length, true, true)?;
+        screen.draw(heard_until as f64 / RATE, length, true, true)?;
     }
 
     let render_writes = machine.borrow().sid_writes.get();
@@ -1847,9 +2425,84 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The next `n` samples of `song`, run on as far as it takes.
+fn next_samples(song: &mut Song, n: usize) -> Vec<f32> {
+    while song.harness.audio.len() < n {
+        song.harness.cycle(&mut song.cpu);
+    }
+    song.harness.audio.drain(..n).collect()
+}
+
+/// Mix `incoming` into `block`, which starts `at` samples into a song ending
+/// at `total` and fading out over its last `fade`, with the gain rising as
+/// the outgoing one falls, so the two always add up to full scale.
+fn cross_fade_in(block: &mut [f32], incoming: &[f32], at: usize, total: usize, fade: usize) {
+    for (i, (out, inc)) in block.iter_mut().zip(incoming).enumerate() {
+        let left = total.saturating_sub(at + i) as f32 / fade as f32;
+        *out += inc * (1.0 - left * left);
+    }
+}
+
+/// Scale `block`, which starts `at` samples into a render ending at `total`,
+/// by the fade-out over the last `fade` samples. The gain falls as the square
+/// of the time left, which the ear hears as a steady fade.
+fn fade_out(block: &mut [f32], at: usize, total: usize, fade: usize) {
+    let fade_from = total.saturating_sub(fade);
+    for (i, sample) in block.iter_mut().enumerate() {
+        let n = at + i;
+        if n >= fade_from {
+            let left = total.saturating_sub(n) as f32 / fade as f32;
+            *sample *= left * left;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fade_covers_only_the_last_stretch_and_reaches_silence() {
+        let mut block = vec![1.0f32; 100];
+        fade_out(&mut block, 0, 100, 10);
+        assert!(block[..90].iter().all(|&s| s == 1.0));
+        assert_eq!(block[90], 1.0);
+        assert!((block[95] - 0.25).abs() < 1e-6);
+        assert!(block[99] < 0.02);
+        assert!(block.windows(2).all(|w| w[1] <= w[0]));
+    }
+
+    #[test]
+    fn the_fade_follows_the_block_position() {
+        // The same render cut into two blocks fades the same as one.
+        let mut whole = vec![1.0f32; 100];
+        fade_out(&mut whole, 0, 100, 30);
+        let mut a = vec![1.0f32; 60];
+        let mut b = vec![1.0f32; 40];
+        fade_out(&mut a, 0, 100, 30);
+        fade_out(&mut b, 60, 100, 30);
+        a.extend(b);
+        assert_eq!(a, whole);
+    }
+
+    #[test]
+    fn a_cross_fade_keeps_the_sum_at_full_scale() {
+        let mut out = vec![1.0f32; 10];
+        fade_out(&mut out, 0, 10, 10);
+        cross_fade_in(&mut out, &[1.0; 10], 0, 10, 10);
+        assert!(out.iter().all(|&s| (s - 1.0).abs() < 1e-6), "{out:?}");
+        let mut quiet = vec![0.0f32; 10];
+        cross_fade_in(&mut quiet, &[1.0; 10], 0, 10, 10);
+        assert!(quiet[0] < 0.01 && quiet[9] > 0.15);
+        assert!(quiet.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    #[test]
+    fn no_fade_leaves_the_samples_alone() {
+        let mut block = vec![0.5f32; 10];
+        fade_out(&mut block, 0, 10, 0);
+        assert!(block.iter().all(|&s| s == 0.5));
+    }
 
     /// Cycles from one underflow to the next, after the first.
     fn period(cia: &mut Cia) -> u64 {

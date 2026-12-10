@@ -394,7 +394,12 @@ pub struct Window {
     meters: Meters,
     /// The playback volume in percent, when the keys can change it.
     volume: Option<u8>,
+    paused: bool,
+    delay: usize,
     fed: usize,
+    /// How many samples were fed before the current song's first, so a
+    /// position in the song can be found among the blocks.
+    base: usize,
     drawn_lines: usize,
     last: Option<(Instant, f64)>,
     interval: Duration,
@@ -411,7 +416,10 @@ impl Window {
             blocks: VecDeque::new(),
             meters: Meters::default(),
             volume: None,
+            paused: false,
+            delay,
             fed: 0,
+            base: 0,
             drawn_lines: 0,
             last: None,
             interval: Duration::from_millis(40),
@@ -421,6 +429,33 @@ impl Window {
     /// Show a volume bar at `percent`, or none.
     pub fn set_volume(&mut self, percent: Option<u8>) {
         self.volume = percent;
+    }
+
+    /// Show the pause mark instead of the play mark.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// Start over on another song, or the same one from the top: the clock,
+    /// spectrum and meters begin again, drawn over the window in place.
+    pub fn change_song(&mut self, info: TuneInfo) {
+        self.analyzer = Analyzer::new(info.sample_rate, BANDS, 60.0, 14_000.0, self.delay);
+        self.info = info;
+        self.blocks.clear();
+        self.meters = Meters::default();
+        self.fed = 0;
+        self.base = 0;
+        self.last = None;
+    }
+
+    /// Carry on into another song with no break in the sound, as when one
+    /// song cross-fades into the next: the song's first `rendered` samples
+    /// have already been fed, mixed into the end of the one before. The
+    /// spectrum and meters run on; the clock starts from the new song's top.
+    pub fn continue_song(&mut self, info: TuneInfo, rendered: usize) {
+        self.info = info;
+        self.base = self.fed.saturating_sub(rendered);
+        self.last = None;
     }
 
     /// The next rendered samples, and the chip's registers after them.
@@ -463,7 +498,8 @@ impl Window {
         };
         self.last = Some((now, played));
         self.analyzer.update(dt.min(0.25));
-        let (regs, loudness) = self.advance((played * f64::from(self.info.sample_rate)) as usize);
+        let (regs, loudness) =
+            self.advance(self.base + (played * f64::from(self.info.sample_rate)) as usize);
         self.meters.update(loudness, dt.min(0.25));
 
         let lines = self.render(played, length, stopped, &regs);
@@ -531,7 +567,11 @@ impl Window {
         let green = style(LCD_GREEN, LCD_BG);
         let mut rows = Vec::new();
         let clock = big_clock(played);
-        let mark = if stopped { "■" } else { "▶" };
+        let mark = match (stopped, self.paused) {
+            (true, _) => "■",
+            (false, true) => "‖",
+            (false, false) => "▶",
+        };
         for (i, digits) in clock.iter().enumerate() {
             let mut row = Row::default();
             row.put(&green, if i == 0 { " " } else { "  " });

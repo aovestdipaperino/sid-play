@@ -9,6 +9,10 @@
   Permissively licensed, with no GPL anywhere. Honest about what that costs.
 </p>
 
+<p align="center">
+  <img src="docs/images/player.gif" alt="The sid-play terminal window playing The Last Ninja: braille clock, spectrum, voice lights, VU meters and volume bar" width="720">
+</p>
+
 ---
 
 `sid-play` takes a PSID or RSID tune from the High Voltage SID Collection, runs the
@@ -29,14 +33,32 @@ cargo run --release -p sid-play --features playback --bin render -- tune.sid --s
 Without `--seconds` a tune plays to its end. A PSID file carries no length, so
 the player looks for HVSC's `DOCUMENTS/Songlengths.md5` in the directories above
 the tune (or takes one from `--songlengths FILE`) and uses the length listed
-for the tune's MD5. A tune the database does not know plays until it has been
-silent for three seconds. Played live it has no other limit, so a tune that
-loops forever plays until you press Ctrl-C; rendered to a WAV file it is capped
-at ten minutes.
+for the tune's MD5. Without a local copy it offers, the first time, to fetch
+one from hvsc.c64.org (about 5 MB) into your cache directory and keep it up to
+date, and remembers your answer; `--download-lengths` fetches it without
+asking and `--no-download-lengths` never does. The database has no licence of
+its own, so the player downloads it for you rather than shipping it. For a tune
+the database does not know, the player works the
+length out itself: it runs a second copy of the tune flat out, with no audio,
+and watches the notes each voice plays until they start repeating or freeze on
+a held note. The scan covers up to an hour of the tune, usually in a few
+seconds of real time; played live, the music starts at once, the clock shows
+`?:??` and the length appears when the scan finds it. `--measure` runs only the
+scan and prints what it found. A tune that neither loops nor freezes plays
+until it has been silent for three seconds; played live it has no other limit,
+so it plays until you stop it, and rendered to a WAV file it is capped at ten
+minutes.
 
-<p align="center">
-  <img src="docs/images/player.gif" alt="The sid-play terminal window playing The Last Ninja: braille clock, spectrum, voice lights, VU meters and volume bar" width="720">
-</p>
+Played live, a file with several songs plays on from the song it starts on
+to the last, each one cross-fading into the next over its final two seconds.
+
+A tune that ends at a set point (its listed or measured length, or the WAV
+cap) fades out over its last two seconds; `--fade S` changes that, and
+`--fade 0` turns it off. An excerpt cut with `--seconds` stops exactly where
+asked unless `--fade` is given.
+
+Live playback keeps two seconds of audio queued, so a busy machine does not
+make it stutter; stopping drops the queue, so the music stops at once.
 
 On a terminal, `render` draws a player window in the style of a classic
 desktop MP3 player, all of it on stderr and most of it in Unicode braille: a
@@ -46,9 +68,13 @@ gate and waveforms of each of the three voices, LED-style VU meters for the
 output (RMS with VU ballistics, and peak with a hold marker), and a seek groove
 along the bottom. With `--sink audio` the window lags the render by the output
 buffer, so it matches what you hear, and a volume bar appears under the seek
-groove: the up and right arrows raise the volume, down and left lower it, in
-steps of 5%, and q, Esc or Ctrl-C stop the tune. The volume is applied as the
-device pulls samples, so a change is heard at once. The window needs a terminal
+groove. The up and down arrows change the volume in steps of 5%. In a file
+with several songs, right moves to the next one (from the last, back to the
+first) and left to the previous; as
+on a CD player, left goes back to the start of the song instead once it is
+more than three seconds in. Space pauses and resumes, and q, Esc or Ctrl-C
+stop the tune. The volume and pause act as the device pulls samples, and a
+song change drops what is queued, so each is heard at once. The window needs a terminal
 at least 72 columns wide. `--quiet` turns it off.
 
 ## The crates

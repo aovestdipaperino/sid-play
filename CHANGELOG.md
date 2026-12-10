@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.0.0 - 2026-12-10
+
+### Added
+
+- A tune with no listed length has it worked out: a private copy runs flat
+  out with no audio, a `looping::Recorder` snapshots each voice's pitch (to
+  the semitone), waveform and gate at every play call, and the length is where
+  the snapshots start repeating (the loop point, after any intro) or freeze on
+  a held note. Live, the scan runs on a thread and the clock fills in when it
+  reports; a WAV render waits for it. Most tunes are measured in under five
+  seconds. `--measure` prints the scan's answer and exits.
+- A tune that ends at a set point (listed or measured length, or the WAV cap)
+  fades out over its last 2 s instead of stopping dead. `--fade S` sets the
+  length, `--fade 0` turns it off; a `--seconds` excerpt stays exact unless
+  `--fade` is given.
+
+- Live playback of a multi-song file no longer stops after the first song: it
+  plays on to the last, each song cross-fading into the next over the 2 s
+  fade-out. The window carries on without a break, its clock starting over.
+- With no songlength database beside the tune, `render` offers once to fetch
+  HVSC's `Songlengths.md5` into the user's cache directory (via `curl`) and
+  remembers the answer; a yes keeps it refreshed every 120 days.
+  `--download-lengths` fetches without asking, `--no-download-lengths` (or
+  `SIDPLAY_NO_DOWNLOAD`) never does. The file has no licence, so it is
+  downloaded per user rather than bundled. The database is now read once per
+  run instead of once per song.
+- Space pauses and resumes live playback; the device plays silence and the
+  queued audio waits, so playback picks up on the sample it left. The play
+  mark turns to a pause mark.
+
+### Changed
+
+- The left and right arrows no longer change the volume (up and down still
+  do). Right moves to the next song of a multi-song file (from the last song,
+  to the first), left to the previous
+  one, or back to the start of the current song once more than 3 s of it has
+  played. Each change drops the queued audio, starts the new song's length
+  lookup or loop scan, and cancels the old song's scan.
+  `sink::AudioSink::volume` became `transport`, returning a `sink::Transport`
+  with the volume, pause and queue control.
+- Live playback queues 2 s of audio instead of 0.35 s, so stalls no longer
+  glitch it. Stopping with q, Esc or Ctrl-C drops the queue, so the sound stops
+  at once instead of playing out the buffer.
+
 ## 0.4.0 - 2026-12-10
 
 ### Added

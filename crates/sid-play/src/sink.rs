@@ -297,6 +297,12 @@ impl Ring {
         Ok(())
     }
 
+    /// Drop everything queued, freeing room for a writer at once.
+    fn clear(&self) {
+        self.lock().clear();
+        self.changed.notify_all();
+    }
+
     /// Move as many queued samples as fit into `out`, without waiting for more.
     fn drain_into(&self, out: &mut [f32]) -> usize {
         let n = {
@@ -342,10 +348,13 @@ impl Ring {
     }
 }
 
-/// How much audio the live sink's ring holds before `write` blocks: long
-/// enough to ride out a scheduling hiccup, short enough that stopping feels
-/// immediate. It is also how far the listener lags the render.
-pub const LIVE_BUFFER_SECONDS: f64 = 0.35;
+/// How much audio the live sink's ring holds before `write` blocks. Two
+/// seconds rides out the emulator falling behind for a moment (a busy
+/// machine, a heavy stretch of a tune) without a glitch. It is also how far
+/// the listener lags the render, which the display allows for; the volume is
+/// applied as samples leave the ring and a stop drops what is queued, so
+/// neither waits on it.
+pub const LIVE_BUFFER_SECONDS: f64 = 2.0;
 
 /// A playback volume shared with the audio callback, so a change is heard at
 /// once rather than after the samples already queued. Cloning gives another
@@ -392,12 +401,57 @@ impl Default for Volume {
     }
 }
 
+/// Live control over what the audio sink plays: its volume, a pause that
+/// holds the queued audio where it is, and a way to drop what is queued (to
+/// stop at once, or to start another song without first hearing the rest of
+/// this one). Cloning gives another handle on the same sink.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "playback"), allow(dead_code))]
+pub struct Transport {
+    volume: Volume,
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ring: std::sync::Arc<Ring>,
+}
+
+#[cfg_attr(not(feature = "playback"), allow(dead_code))]
+impl Transport {
+    fn new(ring: std::sync::Arc<Ring>) -> Self {
+        Self {
+            volume: Volume::new(),
+            paused: std::sync::Arc::default(),
+            ring,
+        }
+    }
+
+    pub fn volume(&self) -> &Volume {
+        &self.volume
+    }
+
+    /// While paused the device plays silence and the queue waits untouched,
+    /// so playback resumes on the very sample it stopped at. Nothing should
+    /// be written while paused: with nothing draining, a full queue would
+    /// block the writer until it reported a stall.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused
+            .store(paused, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Drop every queued sample unheard.
+    pub fn clear(&self) {
+        self.ring.clear();
+    }
+}
+
 #[cfg(feature = "playback")]
 pub use audio::{AudioError, AudioSink};
 
 #[cfg(feature = "playback")]
 mod audio {
-    use super::{Latch, Ring, Sink, Stop, Volume, interleave};
+    use super::{Latch, Ring, Sink, Stop, Transport, interleave};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, Sample, SampleFormat, SizedSample};
     use std::fmt;
@@ -509,7 +563,7 @@ mod audio {
         /// The largest buffer, in frames, the device has asked for so far.
         period: Arc<AtomicUsize>,
         sample_rate: u32,
-        volume: Volume,
+        transport: Transport,
     }
 
     impl AudioSink {
@@ -560,12 +614,12 @@ mod audio {
             let ring = Arc::new(Ring::new(capacity));
             let failed = Arc::new(Latch::new());
             let period = Arc::new(AtomicUsize::new(0));
-            let volume = Volume::new();
+            let transport = Transport::new(Arc::clone(&ring));
             let shared = Shared {
                 ring: &ring,
                 failed: &failed,
                 period: &period,
-                volume: &volume,
+                transport: &transport,
             };
 
             let stream = match format {
@@ -592,14 +646,14 @@ mod audio {
                 failed,
                 period,
                 sample_rate,
-                volume,
+                transport,
             })
         }
 
-        /// A handle on the playback volume, for changing it while the tune
-        /// plays.
-        pub fn volume(&self) -> Volume {
-            self.volume.clone()
+        /// A handle for changing the volume, pausing and dropping the queue
+        /// while the tune plays.
+        pub fn transport(&self) -> Transport {
+            self.transport.clone()
         }
 
         /// The error the device reported, if any. Sticky: the failure stays
@@ -616,7 +670,7 @@ mod audio {
         ring: &'a Arc<Ring>,
         failed: &'a Arc<Latch<cpal::Error>>,
         period: &'a Arc<AtomicUsize>,
-        volume: &'a Volume,
+        transport: &'a Transport,
     }
 
     fn build<T>(
@@ -631,7 +685,7 @@ mod audio {
         let ring = Arc::clone(shared.ring);
         let period_cb = Arc::clone(shared.period);
         let failed = Arc::clone(shared.failed);
-        let volume = shared.volume.clone();
+        let transport = shared.transport.clone();
         let mut scratch: Vec<f32> = Vec::new();
         device.build_output_stream(
             config,
@@ -641,8 +695,13 @@ mod audio {
                 if scratch.len() < frames {
                     scratch.resize(frames, 0.0);
                 }
-                let n = ring.drain_into(&mut scratch[..frames]);
-                let gain = volume.gain();
+                // Paused: silence, and the queue left for later.
+                let n = if transport.is_paused() {
+                    0
+                } else {
+                    ring.drain_into(&mut scratch[..frames])
+                };
+                let gain = transport.volume().gain();
                 if gain != 1.0 {
                     for s in &mut scratch[..n] {
                         *s *= gain;
@@ -711,6 +770,20 @@ mod audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_transport_pauses_and_drops_the_queue() {
+        let ring = std::sync::Arc::new(Ring::new(8));
+        let t = Transport::new(std::sync::Arc::clone(&ring));
+        let other = t.clone();
+        ring.push_blocking(&[1.0; 5], || false).unwrap();
+        other.set_paused(true);
+        assert!(t.is_paused());
+        t.clear();
+        assert_eq!(ring.len(), 0);
+        t.volume().set(40);
+        assert_eq!(other.volume().get(), 40);
+    }
 
     #[test]
     fn the_volume_is_shared_clamped_and_squared() {

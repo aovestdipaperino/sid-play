@@ -4,6 +4,7 @@
 //! path.
 
 pub mod display;
+pub mod looping;
 #[doc(hidden)]
 pub mod poweron;
 #[doc(hidden)]

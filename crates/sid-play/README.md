@@ -34,10 +34,47 @@ besides `mos6510` and `mos6581`.
 
 Without `--seconds` a tune plays to its end. The length comes from HVSC's
 `DOCUMENTS/Songlengths.md5`, found in the directories above the tune or named
-with `--songlengths FILE`. A tune it does not list plays until it has been
-silent for three seconds: with no other limit when played live, so a tune that
-loops forever plays until it is stopped, and for at most ten minutes when
-rendered to a WAV file.
+with `--songlengths FILE`. Failing both, `render` uses a copy in the user's
+cache directory (`$XDG_CACHE_HOME`, `%LOCALAPPDATA%` or `~/.cache`, under
+`sid-play/`). With none there, it asks once at the terminal whether to fetch
+it from hvsc.c64.org with the system's `curl`, and keeps the answer in
+`sid-play/download-answer`; a yes also refreshes the copy once it is 120 days
+old. `--download-lengths` fetches without asking; `--no-download-lengths` or
+`SIDPLAY_NO_DOWNLOAD` never fetches, and neither does a run with no terminal
+to ask at. The database carries no licence, so it is not bundled. For a tune
+it does not list, a second copy of the
+tune runs flat out with no audio while a `looping::Recorder` takes a snapshot
+of each voice's pitch (to the nearest semitone), waveform and gate at every
+play call; the length is where the snapshots start repeating (for a tune with
+an intro, the loop point) or freeze on a held note. Pulse width and the filter
+are ignored, as many players sweep them without resetting, and pitches may
+differ by a semitone, for vibratos that do not restart with the song. A repeat
+is believed once it has gone on for a further period (30 to 60 s) into its
+third time through, so a section played two or three times in a row is not
+taken for the loop. Live, the scan runs on its own thread and the clock shows
+`?:??` until it reports; a WAV render waits for it. `--measure` prints only the
+scan's answer. A tune that neither loops nor freezes within an hour plays until
+it has been silent for three seconds: with no other limit when played live,
+and for at most ten minutes when rendered to a WAV file.
+
+Live, without `--seconds`, a multi-song file plays on to its last song: while
+one song fades out, the next is set up and run alongside, fading in under it
+with the complementary gain, so the two always sum to full scale.
+
+A set end (a listed or measured length, or the WAV cap) fades out over the
+last two seconds, the gain falling as the square of the time left; `--fade S`
+sets the length and `--fade 0` turns it off. A `--seconds` excerpt is cut
+exactly unless `--fade` is given, and a fade never covers more than half the
+render. A tune that ends on silence has nothing to fade.
+
+Live playback queues two seconds of audio (`sink::LIVE_BUFFER_SECONDS`), enough
+to ride out a stall; stopping drops the queue rather than playing it out.
+
+Against the HVSC database, on 18 local test tunes it lists, the scan lands
+within 0.4 s on eleven and within 1.1 s on two more, within 2.1 s on the three
+that freeze (HVSC adds a second or two of release), and is off on two:
+`Tetris`, a 25:42 tune it puts at 27:19, and `All_Terrain_Vehicle_Simulator`,
+whose notes repeat every 46 s although HVSC lists 3:08.
 
 `--subsong N` selects a subsong (0-based). `--trace` prints diagnostics about
 where the tune ran, what it read and which chip registers it wrote. `--ntsc`
@@ -58,8 +95,13 @@ title, the rate, chip, video standard and song in lit boxes, each voice's gate
 and waveforms, the filter mode, LED-style VU meters for the output (RMS with VU
 ballistics, peak with a hold marker) and a seek groove. Under `--sink audio` it
 lags the render by the output buffer, so it shows what is being heard, and it
-adds a volume bar: the up and right arrows raise the volume, down and left
-lower it, in 5% steps, and q, Esc or Ctrl-C stop the tune. The window needs a
+adds a volume bar. Up and down change the volume in 5% steps; right and left
+move to the next and previous song of the file (next from the last song goes
+to the first), left restarting the current
+song instead once more than three seconds of it have been heard; space pauses
+and resumes; q, Esc or Ctrl-C stop the tune. The keys act through a
+`sink::Transport`, which the device callback reads, so the volume and pause
+skip the two-second queue, and a song change empties it. The window needs a
 terminal at least 72 columns wide; `--quiet` turns it off, and it is never
 drawn when stderr is not a terminal.
 
