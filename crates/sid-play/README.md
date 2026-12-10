@@ -6,8 +6,8 @@
 
 Plays C64 PSID and RSID tunes through the [`mos6581`](https://crates.io/crates/mos6581) SID emulator. The 6510
 code runs on the cycle-exact [`mos6510`](https://crates.io/crates/mos6510) crate
-and the chip output is written to a WAV file by default (`render --sink audio`
-plays it live through the default audio device, with `--features playback`). RSID
+and the chip output plays live through the default audio device, or is
+written to a WAV file. RSID
 tunes play when they need only the interrupt hardware (CIA 1 and CIA 2 timer A,
 the VIC-II raster interrupt) and the KERNAL's IRQ and NMI entry points; an RSID
 that calls other ROM routines or runs BASIC does not, because there are no ROMs.
@@ -17,24 +17,23 @@ Licence: MIT OR Apache-2.0.
 ## Usage
 
 ```sh
-cargo run --release -p sid-play --bin render -- tune.sid --seconds 20 --out out.wav
+cargo install sid-play
+sid-play tune.sid                                  # play it, from the first song
+sid-play tune.sid --seconds 20 --out out.wav       # render 20 s to a file
 ```
 
-Playing out loud:
-
-```sh
-cargo run --release -p sid-play --features playback --bin render -- tune.sid --sink audio
-```
-
-`--sink wav` (the default) writes the file named by `--out`; `--sink audio`
-plays through the default output device and ignores `--out`. It needs the
-`playback` feature, the only one, which pulls in `cpal` for the device and
-`crossterm` for the keyboard; without it the default build has no dependencies
-besides `mos6510` and `mos6581`.
+With no `--out` the tune plays live through the default output device; with
+one it is rendered to that file (`--sink wav|audio` chooses explicitly, and a
+WAV render with no `--out` goes to `out.wav`). Live output is the `playback`
+feature, on by default, which pulls in `cpal` for the device and `crossterm`
+for the keyboard. With `--no-default-features` the player only renders WAV
+files and the crate needs nothing besides `mos6510` and `mos6581`; a library
+user who wants only the loader, the WAV writer or the display pieces can turn
+the default off the same way.
 
 Without `--seconds` a tune plays to its end. The length comes from HVSC's
 `DOCUMENTS/Songlengths.md5`, found in the directories above the tune or named
-with `--songlengths FILE`. Failing both, `render` uses a copy in the user's
+with `--songlengths FILE`. Failing both, `sid-play` uses a copy in the user's
 cache directory (`$XDG_CACHE_HOME`, `%LOCALAPPDATA%` or `~/.cache`, under
 `sid-play/`). With none there, it asks once at the terminal whether to fetch
 it from hvsc.c64.org with the system's `curl`, and keeps the answer in
@@ -76,7 +75,8 @@ that freeze (HVSC adds a second or two of release), and is off on two:
 `Tetris`, a 25:42 tune it puts at 27:19, and `All_Terrain_Vehicle_Simulator`,
 whose notes repeat every 46 s although HVSC lists 3:08.
 
-`--subsong N` selects a subsong (0-based). `--trace` prints diagnostics about
+`--subsong N` selects a subsong (0-based); without it the first song plays,
+whatever the file names as its start song. `--trace` prints diagnostics about
 where the tune ran, what it read and which chip registers it wrote. `--ntsc`
 uses the 60 Hz frame clock. `--poweron FILE` starts the tune from a 1024-byte
 RAM image read from FILE instead of the built-in one. `--probe` prints the
@@ -88,7 +88,7 @@ resolved header and exits.
   <img src="https://raw.githubusercontent.com/aovestdipaperino/sid-play/main/docs/images/player.gif" alt="The sid-play terminal window playing The Last Ninja" width="720">
 </p>
 
-On a terminal, `render` draws a player window on stderr in the style of a
+On a terminal, `sid-play` draws a player window on stderr in the style of a
 classic desktop MP3 player, most of it in Unicode braille: a large
 seven-segment clock and a 20-band spectrum analyser on a black LCD, a scrolling
 title, the rate, chip, video standard and song in lit boxes, each voice's gate

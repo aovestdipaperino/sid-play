@@ -13,7 +13,7 @@ const MIN_RMS: f64 = 830.0; // observed 1668
 const MIN_TAIL_RMS: f64 = 640.0; // observed 1278
 
 fn harness() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_render"))
+    PathBuf::from(env!("CARGO_BIN_EXE_sid-play"))
 }
 
 /// The harness, kept from fetching the HVSC songlength database so a tune

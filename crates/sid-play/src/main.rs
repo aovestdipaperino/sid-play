@@ -8,9 +8,11 @@
 //! the KERNAL's own chain entry points at $EA31 and $EA7E-$EA86 when the
 //! block does not cover them.
 //!
-//! `cargo run --release -p sid-play --bin render -- tune.sid [--subsong N] [--seconds S]
-//!         [--songlengths FILE] [--ntsc] [--probe] [--poweron FILE] [--sink wav|audio]
-//!         [--out file.wav] [--quiet]`
+//! `sid-play tune.sid [--subsong N] [--seconds S] [--songlengths FILE] [--ntsc]
+//!          [--probe] [--poweron FILE] [--sink wav|audio] [--out file.wav] [--quiet]`
+//!
+//! With nothing but the tune it plays the file live from its first song, on
+//! through the rest. `--out` renders to a WAV file instead.
 //!
 //! Without `--seconds` the tune plays to its end: the length HVSC's
 //! `Songlengths.md5` gives for it (found above the tune, or named with
@@ -18,9 +20,11 @@
 //! at ten minutes for a WAV render, uncapped when playing live). On a terminal,
 //! a player window drawn in braille runs on stderr; `--quiet` turns it off.
 //!
-//! `--sink audio` plays through the default output device and needs a build
-//! with `--features playback`; `--out` applies only to `--sink wav`. While it
-//! plays, the arrow keys move the volume and q, Esc or Ctrl-C stop.
+//! Live playback goes through the default output device and needs the
+//! `playback` feature, which is on by default; a build without it renders to
+//! `out.wav` unless told otherwise. While it plays, up and down move the volume,
+//! left and right change song (tapped) or rewind and fast-forward (held), space
+//! pauses, and q, Esc or Ctrl-C stop.
 
 use mos6510::{Bus, Cpu};
 use mos6581::{Model, Sid};
@@ -1114,7 +1118,7 @@ fn open_audio() -> Result<(DynSink, Transport), Box<dyn Error>> {
     Err("this build has no audio output; rebuild with --features playback".into())
 }
 
-const USAGE: &str = "usage: render tune.sid [--subsong N] [--seconds S] [--songlengths FILE] [--ntsc] [--probe] [--poweron FILE] [--sink wav|audio] [--out file.wav] [--measure] [--fade S] [--download-lengths|--no-download-lengths] [--quiet]";
+const USAGE: &str = "usage: sid-play tune.sid [--subsong N] [--seconds S] [--songlengths FILE] [--ntsc] [--probe] [--poweron FILE] [--sink wav|audio] [--out file.wav] [--measure] [--fade S] [--download-lengths|--no-download-lengths] [--quiet]";
 
 /// The chip's writable registers as last written.
 fn chip_regs(machine: &Machine) -> Regs {
@@ -1133,8 +1137,8 @@ enum Action {
 
 struct Options {
     tune: Option<PathBuf>,
-    /// 0-based, as the register the init routine reads is. Left unset to mean
-    /// "whatever the tune's own header asks to start on".
+    /// 0-based, as the register the init routine reads is. Unset means the
+    /// first song, whatever the header names as its start song.
     subsong: Option<u8>,
     /// A fixed length. Unset means "to the end of the tune".
     seconds: Option<f64>,
@@ -1147,6 +1151,7 @@ struct Options {
     /// winning. Unset means ask, when someone is at the terminal.
     download: Option<Download>,
     ntsc: bool,
+    /// Live unless `--out` names a file or the build has no audio output.
     sink: SinkKind,
     /// Only read by the WAV sink.
     out: PathBuf,
@@ -1177,6 +1182,8 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         poweron: None,
     };
 
+    let mut sink = None;
+    let mut out = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1196,13 +1203,13 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--no-download-lengths" => o.download = Some(Download::Never),
             "--download-lengths" => o.download = Some(Download::Yes),
             "--sink" => {
-                o.sink = match args.next().ok_or("--sink needs a value")?.as_str() {
+                sink = Some(match args.next().ok_or("--sink needs a value")?.as_str() {
                     "wav" => SinkKind::Wav,
                     "audio" => SinkKind::Audio,
                     other => return Err(format!("--sink wants wav or audio, got {other}").into()),
-                };
+                });
             }
-            "--out" => o.out = PathBuf::from(args.next().ok_or("--out needs a value")?),
+            "--out" => out = Some(PathBuf::from(args.next().ok_or("--out needs a value")?)),
             "--ntsc" => o.ntsc = true,
             "--probe" => o.action = Action::Probe,
             // A probe stops before anything is run, so it wins.
@@ -1223,6 +1230,18 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         }
     }
 
+    // Given nothing else, play live, from the first song.
+    o.sink = sink.unwrap_or(if out.is_some() || !cfg!(feature = "playback") {
+        SinkKind::Wav
+    } else {
+        SinkKind::Audio
+    });
+    if let Some(out) = out {
+        o.out = out;
+    }
+    if o.subsong.is_none() {
+        o.subsong = Some(0);
+    }
     Ok(o)
 }
 

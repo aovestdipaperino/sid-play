@@ -17,18 +17,25 @@
 
 `sid-play` takes a PSID or RSID tune from the High Voltage SID Collection, runs the
 tune's own 6510 machine code one clock cycle at a time, and feeds every
-register write to an emulated MOS 6581 SID chip, which renders a WAV file.
+register write to an emulated MOS 6581 SID chip, which plays through your
+speakers or renders a WAV file.
 
 ```sh
-cargo run --release -p sid-play --bin render -- tune.sid --seconds 60 --out tune.wav
+cargo install sid-play
+sid-play tune.sid
 ```
 
-Playing out loud needs the `playback` feature, which adds `cpal` to open the
-default output device and `crossterm` to read the volume keys:
+That plays the file live from its first song, on through the others. From a
+checkout, `cargo run --release -- tune.sid` does the same. `--out tune.wav`
+renders to a file instead, and `--subsong N` (0-based) starts elsewhere:
 
 ```sh
-cargo run --release -p sid-play --features playback --bin render -- tune.sid --sink audio
+sid-play tune.sid --seconds 60 --out tune.wav
 ```
+
+Live output comes from the default `playback` feature, which adds `cpal` to open
+the default output device and `crossterm` to read the keys. Building with
+`--no-default-features` leaves both out and gives a WAV-only player.
 
 Without `--seconds` a tune plays to its end. A PSID file carries no length, so
 the player looks for HVSC's `DOCUMENTS/Songlengths.md5` in the directories above
@@ -60,7 +67,7 @@ asked unless `--fade` is given.
 Live playback keeps two seconds of audio queued, so a busy machine does not
 make it stutter; stopping drops the queue, so the music stops at once.
 
-On a terminal, `render` draws a player window in the style of a classic
+On a terminal, `sid-play` draws a player window in the style of a classic
 desktop MP3 player, all of it on stderr and most of it in Unicode braille: a
 black LCD with a large seven-segment clock and a 20-band spectrum analyser, a
 scrolling title, lit boxes for the rate, chip, video standard and song, the
@@ -92,7 +99,7 @@ Two crates in two repositories, both on crates.io:
 | | Crate | What it is | Licence |
 |---|---|---|---|
 | <img src="https://raw.githubusercontent.com/aovestdipaperino/mos6581/main/assets/logo.svg" width="120"> | [`mos6581`](https://github.com/aovestdipaperino/mos6581) | The SID chip: oscillators, envelopes, filter, output stage, resampler. Stepped once per Φ2 cycle. | MIT OR Apache-2.0 |
-| <img src="crates/sid-play/assets/logo.svg" width="120"> | [`sid-play`](crates/sid-play) | The player: PSID and RSID loader, a minimal C64 around the tune (CIA timers, VIC-II raster interrupt, memory, call stubs), the `render` binary with its terminal player window, a WAV writer and live audio output. | MIT OR Apache-2.0 |
+| <img src="crates/sid-play/assets/logo.svg" width="120"> | [`sid-play`](crates/sid-play) | The player: PSID and RSID loader, a minimal C64 around the tune (CIA timers, VIC-II raster interrupt, memory, call stubs), the `sid-play` binary with its terminal player window, a WAV writer and live audio output. | MIT OR Apache-2.0 |
 
 The CPU is a separate project: [`mos6510`](https://github.com/aovestdipaperino/mos6510)
 ([crates.io](https://crates.io/crates/mos6510)), a cycle-exact 6510 that passes
@@ -138,7 +145,7 @@ in [`HANDSOFF.md`](HANDSOFF.md)). The differences from real silicon that matter:
 - Envelope curve shapes, the noise generator's wiring, the resonance range and
   the DC levels are clean-room values, so they sound close but not identical.
 - The power-on RAM image is built from documentation and matches 973 of 1024
-  captured bytes. `render --poweron FILE` loads a 1024-byte image of your own
+  captured bytes. `sid-play --poweron FILE` loads a 1024-byte image of your own
   instead.
 
 The full list is in the "Known fidelity gaps" section of

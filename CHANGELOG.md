@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0 - 2026-12-10
+
+### Changed
+
+- The binary is `sid-play` (it was `render`), and `sid-play tune.sid` with
+  nothing else plays the file live from its first song: `playback` is a
+  default feature, the sink is live audio unless `--out` names a file (or the
+  build has no audio), and an unset `--subsong` means the first song rather
+  than the header's start song. `--no-default-features` gives the old
+  WAV-only build.
+
 ## 1.1.0 - 2026-12-10
 
 ### Added
