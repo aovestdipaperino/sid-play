@@ -95,13 +95,34 @@ title, the rate, chip, video standard and song in lit boxes, each voice's gate
 and waveforms, the filter mode, LED-style VU meters for the output (RMS with VU
 ballistics, peak with a hold marker) and a seek groove. Under `--sink audio` it
 lags the render by the output buffer, so it shows what is being heard, and it
-adds a volume bar. Up and down change the volume in 5% steps; right and left
-move to the next and previous song of the file (next from the last song goes
-to the first), left restarting the current
-song instead once more than three seconds of it have been heard; space pauses
-and resumes; q, Esc or Ctrl-C stop the tune. The keys act through a
+adds a volume bar. Up and down change the volume in 5% steps. Held, right
+fast-forwards and left rewinds (8x real time for two seconds, then 30x), the
+clock and seek groove following the position and the play mark turning to
+» or «; the song resumes where the arrow is let go, or stays paused if it was.
+Tapped, right and left move to the next and previous song of the file (next
+from the last song goes to the first), left restarting the current song
+instead once more than three seconds of it have been heard. Space pauses and
+resumes; q, Esc or Ctrl-C stop the tune. The keys act through a
 `sink::Transport`, which the device callback reads, so the volume and pause
-skip the two-second queue, and a song change empties it. The window needs a
+skip the two-second queue, and a seek or song change empties it.
+
+A fast-forward runs the emulation ahead without rendering the chip, which is
+most of its cost, and every ten seconds of song keeps a snapshot of the
+processor, RAM, CIAs, VIC-II and chip registers. A rewind restores the latest
+snapshot before the target and runs forward from there. `mos6581` does not
+expose the chip's analogue state, so after either jump its registers are
+written into a reset chip and the last 0.1 s before the target is rendered and
+dropped, which lets the envelopes and filter settle before anything is heard.
+
+Telling a tap from a hold needs key releases. With a terminal that speaks the
+kitty keyboard protocol the player asks for them, and the Windows console
+always sends them; a tap is then acted on when the key comes up, and a key
+down for 0.4 s, or repeating, is a hold. Elsewhere only presses arrive, and a
+hold shows as the keyboard's auto-repeat, a second press after the repeat
+delay and then a quick stream: two presses within 0.2 s after the first make a
+hold, which ends 0.25 s after the last, and a tap is acted on 0.7 s after it
+if nothing follows (X11's default repeat delay is 660 ms). The first hold
+shows the real repeat delay, and taps settle 150 ms after it from then on. The window needs a
 terminal at least 72 columns wide; `--quiet` turns it off, and it is never
 drawn when stderr is not a terminal.
 

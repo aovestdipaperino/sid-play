@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.1.0 - 2026-12-10
+
+### Added
+
+- Holding right fast-forwards and holding left rewinds, at 8x real time for
+  two seconds and 30x after; taps still change song. The emulation runs ahead
+  without rendering and keeps a snapshot every ten seconds to rewind to.
+  Terminals with the kitty keyboard protocol are asked for key releases;
+  elsewhere a hold is read from the keyboard's auto-repeat.
+- `Transport::queued`, `Analyzer::set_delay`, `Window::seek`,
+  `Window::set_status`, `Window::redraw` and `winamp::Status`.
+
+### Changed
+
+- `Window::draw` and `Window::set_paused` are deprecated in favour of
+  `Window::redraw` and `Window::set_status(Status)`, one state for playing,
+  paused, rewinding, fast-forwarding and stopped. Both still work as in 1.0.
+- The window's clock and spectrum follow what is actually queued rather than
+  assuming a full buffer, so they are right straight after a seek or song
+  change.
+- Live playback no longer prints the summary line when it ends (`--trace`
+  still does).
+- Internal: the player's implicit state machines are explicit enums: how
+  the harness drives the tune (`Drive`, which also replaces three copies of
+  the init/run phase), a song's span and its loop scan (`Span`), the silence
+  rule (`Silence`), the next song's cross-fade (`Handover`), the transport
+  (`Mode`), how the run ended (`Finish`), the arrow keys (`ArrowState`), and
+  the run's action and download choice in the options. WAV renders are
+  byte-for-byte unchanged.
+
 ## 1.0.0 - 2026-12-10
 
 ### Added

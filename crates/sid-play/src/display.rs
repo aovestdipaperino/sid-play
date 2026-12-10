@@ -83,6 +83,7 @@ pub struct Analyzer {
     /// The newest samples, plus `delay` samples the listener has not heard yet.
     history: VecDeque<f32>,
     delay: usize,
+    max_delay: usize,
 }
 
 impl Analyzer {
@@ -119,12 +120,19 @@ impl Analyzer {
             peak_age: vec![0.0; bands],
             history: VecDeque::with_capacity(FFT_SIZE + delay + 4096),
             delay,
+            max_delay: delay,
         }
+    }
+
+    /// Take the window from `delay` samples before the newest, at most the
+    /// delay given to `new`, which sizes the history kept.
+    pub fn set_delay(&mut self, delay: usize) {
+        self.delay = delay.min(self.max_delay);
     }
 
     pub fn feed(&mut self, samples: &[f32]) {
         self.history.extend(samples);
-        let keep = FFT_SIZE + self.delay;
+        let keep = FFT_SIZE + self.max_delay;
         if self.history.len() > keep {
             self.history.drain(..self.history.len() - keep);
         }

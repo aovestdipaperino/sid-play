@@ -259,7 +259,6 @@ impl Ring {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().len()
     }
@@ -443,6 +442,12 @@ impl Transport {
     /// Drop every queued sample unheard.
     pub fn clear(&self) {
         self.ring.clear();
+    }
+
+    /// How many samples are queued, not yet heard: how far the listener is
+    /// behind what has been written.
+    pub fn queued(&self) -> usize {
+        self.ring.len()
     }
 }
 
@@ -777,6 +782,7 @@ mod tests {
         let t = Transport::new(std::sync::Arc::clone(&ring));
         let other = t.clone();
         ring.push_blocking(&[1.0; 5], || false).unwrap();
+        assert_eq!(t.queued(), 5);
         other.set_paused(true);
         assert!(t.is_paused());
         t.clear();

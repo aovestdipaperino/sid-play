@@ -68,13 +68,21 @@ gate and waveforms of each of the three voices, LED-style VU meters for the
 output (RMS with VU ballistics, and peak with a hold marker), and a seek groove
 along the bottom. With `--sink audio` the window lags the render by the output
 buffer, so it matches what you hear, and a volume bar appears under the seek
-groove. The up and down arrows change the volume in steps of 5%. In a file
-with several songs, right moves to the next one (from the last, back to the
-first) and left to the previous; as
-on a CD player, left goes back to the start of the song instead once it is
-more than three seconds in. Space pauses and resumes, and q, Esc or Ctrl-C
-stop the tune. The volume and pause act as the device pulls samples, and a
-song change drops what is queued, so each is heard at once. The window needs a terminal
+groove. The up and down arrows change the volume in steps of 5%. Holding
+right fast-forwards and holding left rewinds, at 8 times normal speed for
+the first two seconds and 30 times after that; the song carries on from
+wherever the arrow is let go. A tap on right moves to the next song of a file
+with several (from the last, back to the first) and a tap on left to the
+previous one; as on a CD player, left goes back to the start of the song
+instead once it is more than three seconds in. Space pauses and resumes, and
+q, Esc or Ctrl-C stop the tune. The volume and pause act as the device pulls
+samples, and a seek or song change drops what is queued, so each is heard at
+once. Terminals that report key releases (kitty, WezTerm, Ghostty, foot,
+recent iTerm2, the Windows console) act on a tap as soon as the key comes up.
+Others, Terminal.app among them, only send repeated presses while a key is
+held, so a tap is acted on once no repeat has followed it: 0.7 s at first,
+and soon after the keyboard's own repeat delay once a hold has shown what that
+is. The window needs a terminal
 at least 72 columns wide. `--quiet` turns it off.
 
 ## The crates

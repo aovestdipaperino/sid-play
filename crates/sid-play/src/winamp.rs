@@ -382,6 +382,30 @@ pub struct TuneInfo {
     pub sample_rate: f32,
 }
 
+/// What the transport is doing, shown by the mark beside the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Status {
+    Playing,
+    Paused,
+    Rewinding,
+    FastForwarding,
+    /// Finished or stopped; the last frame.
+    Stopped,
+}
+
+impl Status {
+    fn mark(self) -> &'static str {
+        match self {
+            Status::Playing => "▶",
+            Status::Paused => "‖",
+            Status::Rewinding => "«",
+            Status::FastForwarding => "»",
+            Status::Stopped => "■",
+        }
+    }
+}
+
 /// The player window, redrawn in place on stderr.
 pub struct Window {
     info: TuneInfo,
@@ -394,7 +418,8 @@ pub struct Window {
     meters: Meters,
     /// The playback volume in percent, when the keys can change it.
     volume: Option<u8>,
-    paused: bool,
+    status: Status,
+    /// The most the listener can lag the render, in samples.
     delay: usize,
     fed: usize,
     /// How many samples were fed before the current song's first, so a
@@ -416,7 +441,7 @@ impl Window {
             blocks: VecDeque::new(),
             meters: Meters::default(),
             volume: None,
-            paused: false,
+            status: Status::Playing,
             delay,
             fed: 0,
             base: 0,
@@ -431,9 +456,29 @@ impl Window {
         self.volume = percent;
     }
 
+    /// Show what the transport is doing.
+    pub fn set_status(&mut self, status: Status) {
+        self.status = status;
+    }
+
     /// Show the pause mark instead of the play mark.
+    #[deprecated(since = "1.1.0", note = "use `set_status`")]
     pub fn set_paused(&mut self, paused: bool) {
-        self.paused = paused;
+        self.status = if paused {
+            Status::Paused
+        } else {
+            Status::Playing
+        };
+    }
+
+    /// Jump to `position` samples into the current song, as a rewind or
+    /// fast-forward does: what was fed before is no longer what is coming, so
+    /// the spectrum starts again; the meters run on.
+    pub fn seek(&mut self, position: usize) {
+        self.analyzer = Analyzer::new(self.info.sample_rate, BANDS, 60.0, 14_000.0, self.delay);
+        self.blocks.clear();
+        self.fed = self.base + position;
+        self.last = None;
     }
 
     /// Start over on another song, or the same one from the top: the clock,
@@ -481,8 +526,10 @@ impl Window {
         }
     }
 
-    /// Redraw, unless the previous redraw was too recent and `force` is false.
-    /// `played` is in seconds; `stopped` swaps the play mark for a stop mark.
+    /// Redraw, unless the previous redraw was too recent and `force` is false;
+    /// `stopped` shows the stop mark. The 1.0 form of [`Window::redraw`]
+    /// with [`Window::set_status`].
+    #[deprecated(since = "1.1.0", note = "use `set_status` and `redraw`")]
     pub fn draw(
         &mut self,
         played: f64,
@@ -490,6 +537,17 @@ impl Window {
         stopped: bool,
         force: bool,
     ) -> io::Result<()> {
+        if stopped {
+            self.status = Status::Stopped;
+        } else if self.status == Status::Stopped {
+            self.status = Status::Playing;
+        }
+        self.redraw(played, length, force)
+    }
+
+    /// Redraw, unless the previous redraw was too recent and `force` is false.
+    /// `played` is how far into the song the listener is, in seconds.
+    pub fn redraw(&mut self, played: f64, length: Length, force: bool) -> io::Result<()> {
         let now = Instant::now();
         let dt = match self.last {
             Some((t, _)) if !force && now.duration_since(t) < self.interval => return Ok(()),
@@ -497,12 +555,17 @@ impl Window {
             None => 0.0,
         };
         self.last = Some((now, played));
+        let heard = self.base + (played * f64::from(self.info.sample_rate)) as usize;
+        // The spectrum is taken from the samples being heard: as far behind
+        // the newest fed as the listener is, which is less than the whole
+        // buffer just after the queue was dropped.
+        self.analyzer
+            .set_delay(self.fed.saturating_sub(heard).min(self.delay));
         self.analyzer.update(dt.min(0.25));
-        let (regs, loudness) =
-            self.advance(self.base + (played * f64::from(self.info.sample_rate)) as usize);
+        let (regs, loudness) = self.advance(heard);
         self.meters.update(loudness, dt.min(0.25));
 
-        let lines = self.render(played, length, stopped, &regs);
+        let lines = self.render(played, length, &regs);
         let mut out = String::new();
         if self.drawn_lines > 0 {
             write!(out, "\x1b[{}A", self.drawn_lines).ok();
@@ -519,7 +582,7 @@ impl Window {
     }
 
     /// Every line of the window, styled.
-    fn render(&self, played: f64, length: Length, stopped: bool, regs: &Regs) -> Vec<String> {
+    fn render(&self, played: f64, length: Length, regs: &Regs) -> Vec<String> {
         let frame = style(LABEL, FRAME_BG);
         let blank = || {
             let mut r = Row::default();
@@ -528,7 +591,7 @@ impl Window {
         };
         let mut lines = vec![self.title_bar(), blank()];
 
-        let lcd = self.lcd(played, stopped);
+        let lcd = self.lcd(played);
         let panel = self.panel(played, length, regs);
         for (left, right) in lcd.into_iter().zip(panel) {
             let mut row = Row::default();
@@ -563,15 +626,11 @@ impl Window {
 
     /// The LCD: a play mark and the clock over the spectrum, one `Row` per
     /// line, each `LCD_CELLS + 2` columns.
-    fn lcd(&self, played: f64, stopped: bool) -> Vec<Row> {
+    fn lcd(&self, played: f64) -> Vec<Row> {
         let green = style(LCD_GREEN, LCD_BG);
         let mut rows = Vec::new();
         let clock = big_clock(played);
-        let mark = match (stopped, self.paused) {
-            (true, _) => "■",
-            (false, true) => "‖",
-            (false, false) => "▶",
-        };
+        let mark = self.status.mark();
         for (i, digits) in clock.iter().enumerate() {
             let mut row = Row::default();
             row.put(&green, if i == 0 { " " } else { "  " });
@@ -798,11 +857,11 @@ mod tests {
         regs[4] = 0x41;
         regs[24] = 0x1f;
         w.feed(&vec![0.1; 9000], regs);
-        let lines = w.render(51.0, Length::Known(198.0), false, &regs);
-        let endless = w.render(51.0, Length::UntilSilence(None), false, &regs);
+        let lines = w.render(51.0, Length::Known(198.0), &regs);
+        let endless = w.render(51.0, Length::UntilSilence(None), &regs);
         assert_eq!(visible(&endless[8]).chars().count(), WIDTH);
         w.set_volume(Some(35));
-        let with_volume = w.render(51.0, Length::Known(198.0), false, &regs);
+        let with_volume = w.render(51.0, Length::Known(198.0), &regs);
         assert_eq!(with_volume.len(), 11);
         let row = visible(&with_volume[9]);
         assert_eq!(row.chars().count(), WIDTH, "{row:?}");
