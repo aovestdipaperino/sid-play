@@ -1,7 +1,7 @@
 //! Keyboard control while a tune plays live: up and down change the volume,
-//! a short press on left or right moves to the previous or next song, a long
-//! one (750 ms or more) starts or stops a rewind or fast-forward, space pauses
-//! and resumes, and q, Esc or Ctrl-C stop the tune.
+//! a short press on left or right moves to the previous or next song, holding
+//! one for 750 ms or more rewinds or fast-forwards until it is let go, space
+//! pauses and resumes, and q, Esc or Ctrl-C stop the tune.
 //!
 //! Reading single key presses needs the terminal in raw mode, which also stops
 //! Ctrl-C from raising a signal; that is why Ctrl-C is handled here as a key.
@@ -42,8 +42,10 @@ pub enum Command {
     Previous,
     /// A short press on right.
     Next,
-    /// A long press: start rewinding or fast-forwarding, or stop.
+    /// An arrow held past 750 ms: rewind or fast-forward until `ScrubEnd`.
     Scrub(Direction),
+    /// The held arrow was let go.
+    ScrubEnd,
     Pause,
     Stop,
 }
@@ -86,9 +88,9 @@ enum ArrowState {
         since: Instant,
         last: Instant,
     },
-    /// A long press that has been acted on, waiting for the key to come up
-    /// so its repeats do nothing more.
-    Spent {
+    /// Held past `LONG_PRESS`: scrubbing until the key comes up. `last` is
+    /// when the latest repeat arrived.
+    Scrubbing {
         direction: Direction,
         last: Instant,
     },
@@ -154,7 +156,7 @@ impl Arrows {
                 // what shows the key was not let go before it.
                 if !self.releases && now.saturating_duration_since(since) >= LONG_PRESS {
                     out.push(Command::Scrub(direction));
-                    ArrowState::Spent {
+                    ArrowState::Scrubbing {
                         direction,
                         last: now,
                     }
@@ -166,7 +168,7 @@ impl Arrows {
                     }
                 }
             }
-            ArrowState::Spent { direction: d, .. } if d == direction => ArrowState::Spent {
+            ArrowState::Scrubbing { direction: d, .. } if d == direction => ArrowState::Scrubbing {
                 direction,
                 last: now,
             },
@@ -189,7 +191,7 @@ impl Arrows {
         match self.state {
             ArrowState::Pressed { direction: d, .. }
             | ArrowState::Held { direction: d, .. }
-            | ArrowState::Spent { direction: d, .. }
+            | ArrowState::Scrubbing { direction: d, .. }
                 if d == direction =>
             {
                 self.settle_now(out);
@@ -198,8 +200,8 @@ impl Arrows {
         }
     }
 
-    /// Time passed with no arrow event: a key down for `LONG_PRESS` is a long
-    /// press, and without release reports a quiet spell settles short
+    /// Time passed with no arrow event: a key down for `LONG_PRESS` starts a
+    /// scrub, and without release reports a quiet spell settles short
     /// presses and lets go of a key whose repeats stopped.
     fn tick(&mut self, now: Instant, out: &mut Vec<Command>) {
         let since = |t: Instant| now.saturating_duration_since(t);
@@ -233,9 +235,9 @@ impl Arrows {
                     self.settle_now(out);
                 }
             }
-            ArrowState::Spent { last, .. } => {
+            ArrowState::Scrubbing { last, .. } => {
                 if !self.releases && since(last) >= RELEASE_GAP {
-                    self.state = ArrowState::Idle;
+                    self.settle_now(out);
                 }
             }
         }
@@ -243,21 +245,23 @@ impl Arrows {
 
     fn long(&mut self, direction: Direction, now: Instant, out: &mut Vec<Command>) {
         out.push(Command::Scrub(direction));
-        self.state = ArrowState::Spent {
+        self.state = ArrowState::Scrubbing {
             direction,
             last: now,
         };
     }
 
     /// Act on the arrows now, as another key is about to be: pending short
-    /// presses are taken, and a held key that was not yet long is one more.
+    /// presses are taken, a held key that was not yet long is one more, and
+    /// a scrub ends.
     fn settle_now(&mut self, out: &mut Vec<Command>) {
         let tap = |direction| match direction {
             Direction::Back => Command::Previous,
             Direction::Forward => Command::Next,
         };
         match self.state {
-            ArrowState::Idle | ArrowState::Spent { .. } => {}
+            ArrowState::Idle => {}
+            ArrowState::Scrubbing { .. } => out.push(Command::ScrubEnd),
             ArrowState::Pressed {
                 direction, presses, ..
             } => out.extend(std::iter::repeat_n(tap(direction), presses as usize)),
@@ -420,10 +424,11 @@ mod tests {
     }
 
     #[test]
-    fn a_long_press_without_release_reports_scrubs_once_past_750_ms() {
+    fn a_held_key_without_release_reports_scrubs_from_750_ms_until_let_go() {
         // Confirmed by the first repeat after the mark, at 825.
         let seen = run(false, &held(Back, 0, 3000, 375, 90), 4000);
-        assert_eq!(seen, vec![(830, Scrub(Back))]);
+        // The last repeat is at 2985; the end follows the release gap.
+        assert_eq!(seen, vec![(830, Scrub(Back)), (3240, ScrubEnd)]);
     }
 
     #[test]
@@ -445,7 +450,10 @@ mod tests {
         script.push((3000, Ev::Down(Forward)));
         let seen = run(false, &script, 4000);
         // 375 ms delay + 150 ms margin.
-        assert_eq!(seen, vec![(830, Scrub(Back)), (3530, Next)]);
+        assert_eq!(
+            seen,
+            vec![(830, Scrub(Back)), (2250, ScrubEnd), (3530, Next)]
+        );
     }
 
     #[test]
@@ -489,11 +497,14 @@ mod tests {
             (3000, Ev::Up(Forward)),
         ];
         let seen = run(false, &script, 3500);
-        assert_eq!(seen, vec![(100, Previous), (1750, Scrub(Forward))]);
+        assert_eq!(
+            seen,
+            vec![(100, Previous), (1750, Scrub(Forward)), (3000, ScrubEnd)]
+        );
     }
 
     #[test]
-    fn with_releases_repeats_after_a_long_press_do_nothing() {
+    fn with_releases_a_scrub_runs_through_repeats_until_release() {
         let script = [
             (0, Ev::Down(Back)),
             (300, Ev::Repeat(Back)),
@@ -502,7 +513,7 @@ mod tests {
             (1200, Ev::Up(Back)),
         ];
         let seen = run(true, &script, 2000);
-        assert_eq!(seen, vec![(750, Scrub(Back))]);
+        assert_eq!(seen, vec![(750, Scrub(Back)), (1200, ScrubEnd)]);
     }
 
     #[test]

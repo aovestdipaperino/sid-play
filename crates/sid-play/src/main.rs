@@ -2041,14 +2041,13 @@ impl Playing {
 enum Mode {
     Playing,
     Paused,
-    /// Rewinding or fast-forwarding, from a long press: the position moves
-    /// from where it was heard, and when the scrub stops the song carries on
-    /// from there, or stays paused if it `was_paused`. `since` is when it
-    /// began or turned round, and `last` the last time the position moved.
+    /// Rewinding or fast-forwarding while an arrow is held: the position
+    /// moves from where it was heard, and when the arrow is let go the song
+    /// carries on from there, or stays paused if it `was_paused`. `last` is
+    /// the last time the position moved.
     Scrubbing {
         direction: keys::Direction,
         target: usize,
-        since: std::time::Instant,
         last: std::time::Instant,
         was_paused: bool,
     },
@@ -2072,14 +2071,9 @@ impl Mode {
     }
 }
 
-/// Rewind and fast-forward speeds, as multiples of real time: slower for the
-/// first `SCRUB_FAST_AFTER` seconds of a hold, for fine moves, then faster.
+/// Rewind and fast-forward speed, as a multiple of real time.
 #[cfg(feature = "playback")]
-const SCRUB_SLOW: f64 = 8.0;
-#[cfg(feature = "playback")]
-const SCRUB_FAST: f64 = 30.0;
-#[cfg(feature = "playback")]
-const SCRUB_FAST_AFTER: f64 = 2.0;
+const SCRUB_SPEED: f64 = 10.0;
 
 /// Stop a rewind or fast-forward where it has got to: the song carries on
 /// from there, or stays paused if it was.
@@ -2581,23 +2575,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 Mode::Scrubbing {
                                     direction,
                                     target,
-                                    since,
                                     last,
                                     was_paused,
                                 } => Mode::Scrubbing {
                                     direction,
                                     target,
-                                    since,
                                     last,
                                     was_paused: !was_paused,
                                 },
                             };
-                        }
-                        // A short press while scrubbing just stops it there.
-                        Command::Previous | Command::Next
-                            if matches!(control.mode, Mode::Scrubbing { .. }) =>
-                        {
-                            end_scrub(control, &mut playing, &mut screen, model.clock_hz());
                         }
                         // As on a CD player: more than a few seconds in, back
                         // goes to the start of this song; nearer the start, to
@@ -2624,26 +2610,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 }));
                             }
                         }
-                        // A long press toggles: the same arrow again stops,
-                        // the other one turns round.
                         Command::Scrub(direction) => match &mut control.mode {
-                            Mode::Scrubbing { direction: d, .. } if *d == direction => {
-                                end_scrub(control, &mut playing, &mut screen, model.clock_hz());
-                            }
-                            Mode::Scrubbing {
-                                direction: d,
-                                since,
-                                ..
-                            } => {
-                                *d = direction;
-                                *since = now;
-                            }
+                            Mode::Scrubbing { direction: d, .. } => *d = direction,
                             Mode::Playing | Mode::Paused => {
-                                // Nothing more is heard until the scrub stops.
+                                // Nothing more is heard until the arrow is let go.
                                 control.mode = Mode::Scrubbing {
                                     direction,
                                     target: heard_at(playing.written),
-                                    since: now,
                                     last: now,
                                     was_paused: control.mode == Mode::Paused,
                                 };
@@ -2651,25 +2624,24 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 handover = Handover::Pending;
                             }
                         },
+                        Command::ScrubEnd => {
+                            end_scrub(control, &mut playing, &mut screen, model.clock_hz());
+                        }
                         Command::Stop => act = Some(Act::Stop),
                     }
                 }
                 if let Mode::Scrubbing {
                     direction,
                     target,
-                    since,
                     last,
                     ..
                 } = &mut control.mode
                 {
-                    let speed = if now.duration_since(*since).as_secs_f64() < SCRUB_FAST_AFTER {
-                        SCRUB_SLOW
-                    } else {
-                        SCRUB_FAST
-                    };
-                    let step = (now.duration_since(*last).as_secs_f64() * speed * RATE) as usize;
+                    let step =
+                        (now.duration_since(*last).as_secs_f64() * SCRUB_SPEED * RATE) as usize;
                     *last = now;
-                    // Reaching either end stops the scrub there.
+                    // Reaching either end stops the scrub there, even with
+                    // the arrow still down.
                     let at_end = match direction {
                         Direction::Back => {
                             // Only moved here; the emulation follows when it

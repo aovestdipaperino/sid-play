@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.2 - 2026-12-10
+
+### Changed
+
+- Rewind and fast-forward last only while the arrow is held (750 ms or more)
+  instead of toggling, and run at a steady 10x real time instead of
+  speeding up from 8x to 30x. A short press still changes song.
+
 ## 1.2.1 - 2026-12-10
 
 ### Fixed

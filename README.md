@@ -79,19 +79,17 @@ groove. The up and down arrows change the volume in steps of 5%. A short
 press on right (under 750 ms) moves to the next song of a file with several
 (from the last, back to the first) and on left to the previous one; as on a
 CD player, left goes back to the start of the song instead once it is more
-than three seconds in. A long press on right starts fast-forwarding and on
-left rewinding, at 8 times normal speed for two seconds and 30 times after
-that; it keeps going after the key comes up, until another long press on the
-same arrow, a short press on either, or the start or end of the song stops it
-(a long press on the other arrow turns it round). Space pauses and resumes,
+than three seconds in. Holding right for longer fast-forwards and holding
+left rewinds, at 10 times normal speed, until the key comes up or the song's
+start or end is reached; the song carries on from there. Space pauses and resumes,
 and q, Esc or Ctrl-C stop the tune. The volume and pause act as the device
 pulls samples, and a seek or song change drops what is queued, so each is
 heard at once. A short press is acted on as soon as the key comes up in
 terminals that report releases (kitty, WezTerm, Ghostty, foot, the Windows
 console). Elsewhere, Terminal.app and Warp among them, only repeated presses
 show a key is held, so a short press is acted on once no repeat has followed
-it: 0.7 s at first, and soon after the keyboard's own repeat delay once a long
-press has shown what that is. The window needs a terminal
+it: 0.7 s at first, and soon after the keyboard's own repeat delay once a held
+key has shown what that is. The window needs a terminal
 at least 72 columns wide. `--quiet` turns it off.
 
 ## The crates
