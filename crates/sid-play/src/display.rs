@@ -1,24 +1,18 @@
-//! The terminal display: a progress bar and a spectrum analyser, both drawn in
-//! Unicode braille. Each braille character is a grid of dots two wide and four
-//! tall, so one character holds two spectrum bands at four height steps each,
-//! and one character of the progress bar advances in two steps. A band's
-//! recent peak stays above its bar as a single dot and sinks slowly.
+//! The building blocks of the terminal display: a spectrum analyser drawn in
+//! Unicode braille, and the clock text. Each braille character is a grid of
+//! dots two wide and four tall, so one character holds two spectrum bands at
+//! four height steps each. A band's recent peak stays above its bar as a
+//! single dot and sinks slowly. The player window itself is in
+//! [`crate::winamp`].
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
-use std::io::{self, Write};
-use std::time::{Duration, Instant};
 
 /// The blank braille pattern; every other pattern is this plus dot bits.
-const BRAILLE: u32 = 0x2800;
+pub(crate) const BRAILLE: u32 = 0x2800;
 /// The dot bits of a braille cell's left and right columns, top to bottom
 /// (dots 1, 2, 3, 7 and 4, 5, 6, 8 in braille numbering).
-const LEFT: [u8; 4] = [0x01, 0x02, 0x04, 0x40];
-const RIGHT: [u8; 4] = [0x08, 0x10, 0x20, 0x80];
-/// Progress bar cells: played, half played, and still to come (a bottom line).
-const BAR_FULL: char = '⣿';
-const BAR_HALF: char = '⣇';
-const BAR_TRACK: char = '⣀';
+pub(crate) const LEFT: [u8; 4] = [0x01, 0x02, 0x04, 0x40];
+pub(crate) const RIGHT: [u8; 4] = [0x08, 0x10, 0x20, 0x80];
 
 /// Samples per analysis window: 186 ms at 44.1 kHz, 5.4 Hz per bin, fine
 /// enough that the narrow bands at the bottom of a 128-band log axis still
@@ -212,26 +206,13 @@ pub fn spectrum_rows(levels: &[f32], peaks: &[f32], height: usize) -> Vec<String
     rows
 }
 
-/// `width` braille cells, filled for the part done over a bottom line for the
-/// rest, advancing half a cell at a time.
-pub fn progress_bar(fraction: f64, width: usize) -> String {
-    let halves = ((fraction.clamp(0.0, 1.0) * 2.0 * width as f64).round() as usize).min(2 * width);
-    (0..width)
-        .map(|i| match halves.saturating_sub(2 * i) {
-            0 => BAR_TRACK,
-            1 => BAR_HALF,
-            _ => BAR_FULL,
-        })
-        .collect()
-}
-
 /// `m:ss`.
 pub fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0).floor() as u64;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// How the end of the tune is decided, for the line under the bar.
+/// How the end of the tune is decided, for the display.
 #[derive(Debug, Clone, Copy)]
 pub enum Length {
     /// Known: from the database or the command line.
@@ -240,128 +221,9 @@ pub enum Length {
     UntilSilence(f64),
 }
 
-/// The ANSI colour for row `cell` (from the bottom) of a spectrum `height`
-/// rows tall: green, then yellow, then red near the top.
-fn colour(cell: usize, height: usize) -> &'static str {
-    let f = (cell + 1) as f32 / height as f32;
-    if f > 0.85 {
-        "\x1b[31m"
-    } else if f > 0.6 {
-        "\x1b[33m"
-    } else {
-        "\x1b[32m"
-    }
-}
-
-/// Redraws the header, spectrum and progress bar in place on a terminal.
-pub struct Screen {
-    analyzer: Analyzer,
-    title: String,
-    height: usize,
-    drawn_lines: usize,
-    /// When the previous redraw happened, and how far into the tune it was.
-    /// The bars fall with the tune's time, not the wall clock, so a WAV render
-    /// that runs faster than real time still moves like the music.
-    last: Option<(Instant, f64)>,
-    interval: Duration,
-}
-
-impl Screen {
-    /// Two bands per character: 64 columns wide.
-    pub const BANDS: usize = 128;
-    pub const HEIGHT: usize = 8;
-
-    /// `delay` is how many rendered samples sit between the render and the
-    /// listener; the spectrum and clock lag the render by that much.
-    pub fn new(title: String, sample_rate: f32, delay: usize) -> Self {
-        Self {
-            analyzer: Analyzer::new(sample_rate, Self::BANDS, 40.0, 16_000.0, delay),
-            title,
-            height: Self::HEIGHT,
-            drawn_lines: 0,
-            last: None,
-            interval: Duration::from_millis(40),
-        }
-    }
-
-    pub fn feed(&mut self, samples: &[f32]) {
-        self.analyzer.feed(samples);
-    }
-
-    /// Redraw, unless the previous redraw was too recent and `force` is false.
-    /// `played` is in seconds.
-    pub fn draw(&mut self, played: f64, length: Length, force: bool) -> io::Result<()> {
-        let now = Instant::now();
-        let dt = match self.last {
-            Some((t, _)) if !force && now.duration_since(t) < self.interval => return Ok(()),
-            Some((_, before)) => (played - before).max(0.0) as f32,
-            None => 0.0,
-        };
-        self.last = Some((now, played));
-        self.analyzer.update(dt.min(0.25));
-
-        let mut out = String::new();
-        if self.drawn_lines > 0 {
-            write!(out, "\x1b[{}A", self.drawn_lines).ok();
-        }
-        let mut lines = 0;
-        let mut line = |out: &mut String, text: &str| {
-            out.push_str("\r\x1b[2K");
-            out.push_str(text);
-            out.push('\n');
-            lines += 1;
-        };
-
-        line(&mut out, &format!("\x1b[1m{}\x1b[0m", self.title));
-        let rows = spectrum_rows(self.analyzer.levels(), self.analyzer.peaks(), self.height);
-        for (r, row) in rows.iter().enumerate() {
-            let cell = self.height - 1 - r;
-            line(
-                &mut out,
-                &format!(" {}{}\x1b[0m", colour(cell, self.height), row),
-            );
-        }
-        let axis_width = Self::BANDS.div_ceil(2);
-        let (left, right) = ("40 Hz", "16 kHz");
-        line(
-            &mut out,
-            &format!(
-                " \x1b[2m{left}{}{right}\x1b[0m",
-                " ".repeat(axis_width.saturating_sub(left.len() + right.len()))
-            ),
-        );
-        let (fraction, total, note) = match length {
-            Length::Known(t) => (played / t, clock(t), ""),
-            Length::UntilSilence(cap) => (played / cap, "?:??".to_owned(), "  (until silence)"),
-        };
-        line(
-            &mut out,
-            &format!(
-                " {} {} / {}{note}",
-                progress_bar(fraction, axis_width),
-                clock(played),
-                total
-            ),
-        );
-
-        self.drawn_lines = lines;
-        let mut err = io::stderr().lock();
-        err.write_all(out.as_bytes())?;
-        err.flush()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_progress_bar_fills_half_a_cell_at_a_time() {
-        assert_eq!(progress_bar(0.0, 4), "⣀⣀⣀⣀");
-        assert_eq!(progress_bar(0.375, 4), "⣿⣇⣀⣀");
-        assert_eq!(progress_bar(0.5, 4), "⣿⣿⣀⣀");
-        assert_eq!(progress_bar(7.0, 4), "⣿⣿⣿⣿");
-    }
 
     #[test]
     fn the_clock_reads_minutes_and_seconds() {

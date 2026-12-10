@@ -15,17 +15,18 @@
 //! Without `--seconds` the tune plays to its end: the length HVSC's
 //! `Songlengths.md5` gives for it (found above the tune, or named with
 //! `--songlengths`), or else until it has been silent for a few seconds, capped
-//! at ten minutes. On a terminal, a progress bar and a spectrum analyser drawn
-//! in braille run on stderr; `--quiet` turns them off.
+//! at ten minutes. On a terminal, a player window drawn in braille runs on
+//! stderr; `--quiet` turns it off.
 //!
 //! `--sink audio` plays through the default output device and needs a build
 //! with `--features playback`; `--out` applies only to `--sink wav`.
 
 use mos6510::{Bus, Cpu};
 use mos6581::{Model, Sid};
-use sid_play::display::{Length, Screen};
+use sid_play::display::Length;
 use sid_play::sink::{SampleFormat, Sink, WavSink, WavSpec};
 use sid_play::songlength;
+use sid_play::winamp::{Regs, TuneInfo, Window};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -1084,6 +1085,11 @@ fn open_audio() -> Result<DynSink, Box<dyn Error>> {
 
 const USAGE: &str = "usage: render tune.sid [--subsong N] [--seconds S] [--songlengths FILE] [--ntsc] [--probe] [--poweron FILE] [--sink wav|audio] [--out file.wav] [--quiet]";
 
+/// The chip's writable registers as last written.
+fn chip_regs(machine: &Machine) -> Regs {
+    std::array::from_fn(|r| machine.sid.read(r))
+}
+
 struct Options {
     tune: Option<PathBuf>,
     /// 0-based, as the register the init routine reads is. Left unset to mean
@@ -1547,26 +1553,31 @@ fn run() -> Result<(), Box<dyn Error>> {
     let never_heard_after = (NEVER_HEARD_SECONDS * RATE) as usize;
 
     let mut screen = (!opts.quiet && std::io::stderr().is_terminal()).then(|| {
-        let mut title = match (psid.name.as_str(), psid.author.as_str()) {
-            ("", "") => path.display().to_string(),
-            (name, "") => name.to_owned(),
-            (name, author) => format!("{name} \u{b7} {author}"),
-        };
-        if !psid.released.is_empty() {
-            title.push_str(&format!(" ({})", psid.released));
-        }
-        title.push_str(&format!(
-            "  \x1b[0;2msong {}/{}, {}\x1b[0m",
-            loaded.song,
-            loaded.songs,
-            if pal { "PAL" } else { "NTSC" }
-        ));
         // Live audio reaches the speaker one ring buffer after it is rendered.
         let delay = match opts.sink {
             SinkKind::Audio => (sid_play::sink::LIVE_BUFFER_SECONDS * RATE) as usize,
             SinkKind::Wav => 0,
         };
-        (Screen::new(title, RATE as f32, delay), delay)
+        let title = match (psid.name.as_str(), psid.author.as_str()) {
+            ("", "") => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |f| f.to_string_lossy().into_owned(),
+            ),
+            (name, "") => name.to_owned(),
+            (name, author) => format!("{author} - {name}"),
+        };
+        let window = Window::new(
+            TuneInfo {
+                title,
+                released: psid.released.clone(),
+                song: loaded.song,
+                songs: loaded.songs,
+                pal,
+                sample_rate: RATE as f32,
+            },
+            delay,
+        );
+        (window, delay)
     });
     let mut sink: DynSink = match opts.sink {
         SinkKind::Wav => Box::new(BoxErr(WavSink::create(
@@ -1612,8 +1623,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         if let Some((screen, delay)) = screen.as_mut() {
-            screen.feed(block);
-            screen.draw(written.saturating_sub(*delay) as f64 / RATE, length, false)?;
+            screen.feed(block, chip_regs(&machine.borrow()));
+            screen.draw(
+                written.saturating_sub(*delay) as f64 / RATE,
+                length,
+                false,
+                false,
+            )?;
         }
         harness.audio.clear();
         if matches!(length, Length::UntilSilence(_))
@@ -1625,7 +1641,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     sink.finish()?;
     if let Some((screen, _)) = screen.as_mut() {
-        screen.draw(written as f64 / RATE, length, true)?;
+        screen.draw(written as f64 / RATE, length, true, true)?;
     }
 
     let render_writes = machine.borrow().sid_writes.get();

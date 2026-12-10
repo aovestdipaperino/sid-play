@@ -10,3 +10,4 @@ pub mod poweron;
 pub mod poweron_clean;
 pub mod sink;
 pub mod songlength;
+pub mod winamp;

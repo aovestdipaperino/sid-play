@@ -10,13 +10,18 @@
   dependency). A tune the database does not list ends after 3 s of silence, or
   10 s if it never sounds, capped at 10 minutes. A known length is rendered to
   the exact sample; before, the last 4096-sample block could overshoot it.
-- On a terminal, a progress bar and a 128-band spectrum analyser drawn in
-  Unicode braille (two bands per character, 32 height steps over 8 rows, an
-  8192-point FFT) run on stderr. Under `--sink audio` they lag the render by
-  the output buffer (`sink::LIVE_BUFFER_SECONDS`) to match what is heard.
-  `--quiet` turns them off; they are never drawn when stderr is not a terminal.
 - The PSID header's name, author and released fields are parsed for the
   display's title line.
+- On a terminal, a player window in the style of a classic desktop MP3 player
+  runs on stderr. A black LCD holds a large seven-segment clock and a 20-band
+  spectrum, both drawn in braille. Beside it are a scrolling title, the rate,
+  chip, clock and song in lit boxes, each voice's gate and waveforms, the
+  filter mode, and sliders that follow the tune's master volume and filter
+  cutoff. A braille seek groove runs along the bottom. The chip's registers
+  are snapshotted per block and shown at the moment heard, not the moment
+  rendered: under `--sink audio` everything lags the render by the output
+  buffer (`sink::LIVE_BUFFER_SECONDS`). `--quiet` turns the window off; it is
+  never drawn when stderr is not a terminal.
 
 ### Changed
 

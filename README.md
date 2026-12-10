@@ -32,12 +32,14 @@ the tune (or takes one from `--songlengths FILE`) and uses the length listed
 for the tune's MD5. A tune the database does not know plays until it has been
 silent for three seconds, capped at ten minutes, since most tunes loop forever.
 
-On a terminal, `render` draws a progress bar and a 128-band spectrum analyser on
-stderr in Unicode braille. Each braille character is a grid of dots two wide and
-four tall, so the analyser packs two bands into every character at four height
-steps per row, and each band's recent peak hangs above its bar as a single dot.
-With `--sink audio` the display lags the render by the output
-buffer, so it matches what you hear. `--quiet` turns it off.
+On a terminal, `render` draws a player window in the style of a classic
+desktop MP3 player, all of it on stderr and most of it in Unicode braille: a
+black LCD with a large seven-segment clock and a 20-band spectrum analyser, a
+scrolling title, lit boxes for the rate, chip, video standard and song, the
+gate and waveforms of each of the three voices, sliders that track the tune's
+own master volume and filter cutoff, and a seek groove along the bottom. With
+`--sink audio` the window lags the render by the output buffer, so it matches
+what you hear. `--quiet` turns it off.
 
 ## The crates
 
