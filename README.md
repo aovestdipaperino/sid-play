@@ -11,7 +11,7 @@
 
 ---
 
-`sid-play` takes a PSID tune from the High Voltage SID Collection, runs the
+`sid-play` takes a PSID or RSID tune from the High Voltage SID Collection, runs the
 tune's own 6510 machine code one clock cycle at a time, and feeds every
 register write to an emulated MOS 6581 SID chip, which renders a WAV file.
 
@@ -19,8 +19,8 @@ register write to an emulated MOS 6581 SID chip, which renders a WAV file.
 cargo run --release -p sid-play --bin render -- tune.sid --seconds 60 --out tune.wav
 ```
 
-Playing out loud needs the `playback` feature, which adds `cpal` and opens the
-default output device:
+Playing out loud needs the `playback` feature, which adds `cpal` to open the
+default output device and `crossterm` to read the volume keys:
 
 ```sh
 cargo run --release -p sid-play --features playback --bin render -- tune.sid --sink audio
@@ -30,16 +30,26 @@ Without `--seconds` a tune plays to its end. A PSID file carries no length, so
 the player looks for HVSC's `DOCUMENTS/Songlengths.md5` in the directories above
 the tune (or takes one from `--songlengths FILE`) and uses the length listed
 for the tune's MD5. A tune the database does not know plays until it has been
-silent for three seconds, capped at ten minutes, since most tunes loop forever.
+silent for three seconds. Played live it has no other limit, so a tune that
+loops forever plays until you press Ctrl-C; rendered to a WAV file it is capped
+at ten minutes.
+
+<p align="center">
+  <img src="docs/images/player.gif" alt="The sid-play terminal window playing The Last Ninja: braille clock, spectrum, voice lights, VU meters and volume bar" width="720">
+</p>
 
 On a terminal, `render` draws a player window in the style of a classic
 desktop MP3 player, all of it on stderr and most of it in Unicode braille: a
 black LCD with a large seven-segment clock and a 20-band spectrum analyser, a
 scrolling title, lit boxes for the rate, chip, video standard and song, the
-gate and waveforms of each of the three voices, sliders that track the tune's
-own master volume and filter cutoff, and a seek groove along the bottom. With
-`--sink audio` the window lags the render by the output buffer, so it matches
-what you hear. `--quiet` turns it off.
+gate and waveforms of each of the three voices, LED-style VU meters for the
+output (RMS with VU ballistics, and peak with a hold marker), and a seek groove
+along the bottom. With `--sink audio` the window lags the render by the output
+buffer, so it matches what you hear, and a volume bar appears under the seek
+groove: the up and right arrows raise the volume, down and left lower it, in
+steps of 5%, and q, Esc or Ctrl-C stop the tune. The volume is applied as the
+device pulls samples, so a change is heard at once. The window needs a terminal
+at least 72 columns wide. `--quiet` turns it off.
 
 ## The crates
 
@@ -48,7 +58,7 @@ Two crates in two repositories, both on crates.io:
 | | Crate | What it is | Licence |
 |---|---|---|---|
 | <img src="https://raw.githubusercontent.com/aovestdipaperino/mos6581/main/assets/logo.svg" width="120"> | [`mos6581`](https://github.com/aovestdipaperino/mos6581) | The SID chip: oscillators, envelopes, filter, output stage, resampler. Stepped once per Φ2 cycle. | MIT OR Apache-2.0 |
-| <img src="crates/sid-play/assets/logo.svg" width="120"> | [`sid-play`](crates/sid-play) | The player: PSID loader, a minimal C64 around the tune (CIA timer, memory, call stubs), the `render` binary and a WAV writer. | MIT OR Apache-2.0 |
+| <img src="crates/sid-play/assets/logo.svg" width="120"> | [`sid-play`](crates/sid-play) | The player: PSID and RSID loader, a minimal C64 around the tune (CIA timers, VIC-II raster interrupt, memory, call stubs), the `render` binary with its terminal player window, a WAV writer and live audio output. | MIT OR Apache-2.0 |
 
 The CPU is a separate project: [`mos6510`](https://github.com/aovestdipaperino/mos6510)
 ([crates.io](https://crates.io/crates/mos6510)), a cycle-exact 6510 that passes

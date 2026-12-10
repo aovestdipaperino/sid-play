@@ -1,8 +1,8 @@
 # rust-sid - handoff notes
 
-Branch `main`, sid-play 0.3.0 (unreleased). `cargo test` passes: 57 tests (25 unit tests in
-the library, 8 in the binary and 24 fixture tests); `cargo test --features playback`
-passes 57 (26, 8 and 23, because the no-audio refusal fixture test only exists without the feature).
+Branch `main`, sid-play 0.4.0. `cargo test` passes: 89 tests (48 unit tests in
+the library, 12 in the binary and 29 fixture tests); `cargo test --features playback`
+passes 89 (49, 12 and 28, because the no-audio refusal fixture test only exists without the feature).
 `cargo clippy --all-targets -- -D warnings` is clean with and without
 `--features playback`, and `cargo fmt --check` is clean. There is a single
 licence configuration; the `gpl-data` feature was removed in 0.2.0. The only

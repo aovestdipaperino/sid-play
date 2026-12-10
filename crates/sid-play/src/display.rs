@@ -217,8 +217,9 @@ pub fn clock(seconds: f64) -> String {
 pub enum Length {
     /// Known: from the database or the command line.
     Known(f64),
-    /// Unknown: playing until the tune goes quiet, at most this long.
-    UntilSilence(f64),
+    /// Unknown: playing until the tune goes quiet, at most this long when a
+    /// cap is set, else for as long as it keeps sounding.
+    UntilSilence(Option<f64>),
 }
 
 #[cfg(test)]

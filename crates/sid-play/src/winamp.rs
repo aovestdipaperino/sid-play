@@ -2,8 +2,9 @@
 //! terminal. A black LCD on the left carries a large clock and a small
 //! spectrum analyser, both built from Unicode braille; on the right sit a
 //! scrolling title, the playback facts in little lit boxes, the state of the
-//! chip's three voices and filter, and two sliders that follow the tune's own
-//! master volume and filter cutoff. A seek groove runs along the bottom.
+//! chip's three voices and filter, and a pair of LED-style VU meters for the
+//! output, one with VU ballistics and one for peaks. A seek groove runs along
+//! the bottom, and under it, when the volume can be changed, a volume bar.
 //!
 //! Everything is drawn in 256-colour ANSI on stderr and redrawn in place.
 
@@ -30,6 +31,19 @@ const SPECTRUM_ROWS: usize = 3;
 /// Characters per second the title scrolls by.
 const SCROLL_PER_SECOND: f64 = 4.0;
 
+/// The quietest level the VU meters show, in dBFS; the top is 0 dBFS.
+const METER_FLOOR_DB: f32 = -48.0;
+/// The meter zones: yellow from here up, red from `METER_RED_DB` up.
+const METER_YELLOW_DB: f32 = -18.0;
+const METER_RED_DB: f32 = -6.0;
+/// The RMS meter's integration time: a VU meter's 300 ms.
+const VU_SECONDS: f32 = 0.3;
+/// How fast the peak meter falls, and how fast its hold marker sinks after
+/// holding for `PEAK_HOLD_SECONDS`, in dB per second.
+const PEAK_FALL_DB_PER_SECOND: f32 = 24.0;
+const HOLD_FALL_DB_PER_SECOND: f32 = 12.0;
+const PEAK_HOLD_SECONDS: f32 = 1.0;
+
 // The palette, as 256-colour indices.
 const FRAME_BG: u8 = 238;
 const LCD_BG: u8 = 16;
@@ -41,6 +55,14 @@ const SILVER: u8 = 253;
 const GROOVE_BG: u8 = 234;
 /// Spectrum rows, top first: orange, yellow, green.
 const SPECTRUM_COLOURS: [u8; SPECTRUM_ROWS] = [208, 184, 40];
+/// Meter segments, lit and unlit, for the green, yellow and red zones.
+const METER_LIT: [u8; 3] = [46, 226, 196];
+const METER_UNLIT: [u8; 3] = [22, 58, 52];
+const METER_HOLD: u8 = 231;
+/// Volume bar cells, each one step of `VOLUME_STEP` percent.
+const VOLUME_CELLS: usize = 20;
+/// How far one key press moves the volume, in percent.
+pub const VOLUME_STEP: u8 = 5;
 
 /// Foreground and background, with bold and dim cleared.
 fn style(fg: u8, bg: u8) -> String {
@@ -157,17 +179,162 @@ pub fn marquee(text: &str, width: usize, offset: usize) -> String {
         .collect()
 }
 
-/// A slider `width` cells wide at `fraction` of its travel: gold up to the
-/// thumb, grey beyond it.
-fn slider(fraction: f32, width: usize) -> String {
-    let thumb = (fraction.clamp(0.0, 1.0) * (width - 1) as f32).round() as usize;
-    let mut out = style(GOLD, FRAME_BG);
-    out.push_str(&"━".repeat(thumb));
-    out.push_str(&style(SILVER, FRAME_BG));
-    out.push('█');
-    out.push_str(&style(UNLIT, FRAME_BG));
-    out.push_str(&"━".repeat(width - 1 - thumb));
+/// Decibels relative to full scale, floored well below the meters' range.
+fn dbfs(linear: f32) -> f32 {
+    20.0 * linear.max(1e-6).log10()
+}
+
+/// The loudness of a stretch of output, in linear full-scale units.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Loudness {
+    pub rms: f32,
+    pub peak: f32,
+}
+
+impl Loudness {
+    pub fn of(samples: &[f32]) -> Self {
+        if samples.is_empty() {
+            return Self::default();
+        }
+        let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+        let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        Self {
+            rms: power.sqrt(),
+            peak,
+        }
+    }
+
+    fn max(self, other: Self) -> Self {
+        Self {
+            rms: self.rms.max(other.rms),
+            peak: self.peak.max(other.peak),
+        }
+    }
+}
+
+/// The two meters' needles: an RMS level with VU ballistics, a peak level
+/// that jumps up and falls back, and a peak-hold marker that waits before it
+/// sinks. All in dBFS.
+#[derive(Debug, Clone)]
+pub struct Meters {
+    rms: f32,
+    peak_db: f32,
+    hold_db: f32,
+    hold_age: f32,
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        Self {
+            rms: 0.0,
+            peak_db: METER_FLOOR_DB,
+            hold_db: METER_FLOOR_DB,
+            hold_age: 0.0,
+        }
+    }
+}
+
+impl Meters {
+    /// Move the needles towards `level`, `dt` seconds after the last update.
+    pub fn update(&mut self, level: Loudness, dt: f32) {
+        let follow = 1.0 - (-dt / VU_SECONDS).exp();
+        self.rms += (level.rms - self.rms) * follow;
+        let peak = dbfs(level.peak).max(METER_FLOOR_DB);
+        self.peak_db = peak.max(self.peak_db - PEAK_FALL_DB_PER_SECOND * dt);
+        if self.peak_db >= self.hold_db {
+            self.hold_db = self.peak_db;
+            self.hold_age = 0.0;
+        } else {
+            self.hold_age += dt;
+            if self.hold_age > PEAK_HOLD_SECONDS {
+                self.hold_db = (self.hold_db - HOLD_FALL_DB_PER_SECOND * dt).max(self.peak_db);
+            }
+        }
+    }
+
+    pub fn rms_db(&self) -> f32 {
+        dbfs(self.rms).max(METER_FLOOR_DB)
+    }
+
+    pub fn peak_db(&self) -> f32 {
+        self.peak_db
+    }
+
+    pub fn hold_db(&self) -> f32 {
+        self.hold_db
+    }
+}
+
+/// Where `db` falls along a meter, from 0 at the floor to 1 at 0 dBFS.
+fn meter_fraction(db: f32) -> f32 {
+    ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0)
+}
+
+/// An LED-style meter `cells` wide on the LCD background: every segment shows,
+/// dim when unlit, in the colour of its zone; the level fills half a cell at a
+/// time, and an optional hold marker sits as a bright half-cell above it.
+pub fn vu_bar(level_db: f32, hold_db: Option<f32>, cells: usize) -> String {
+    let halves = (meter_fraction(level_db) * (2 * cells) as f32).round() as usize;
+    let hold = hold_db.map(|h| {
+        let at = (meter_fraction(h) * cells as f32).ceil() as usize;
+        at.clamp(1, cells) - 1
+    });
+    let mut out = String::new();
+    for i in 0..cells {
+        let top_db = METER_FLOOR_DB * (1.0 - (i + 1) as f32 / cells as f32);
+        let zone = if top_db > METER_RED_DB {
+            2
+        } else if top_db > METER_YELLOW_DB {
+            1
+        } else {
+            0
+        };
+        let (colour, glyph) = match halves.saturating_sub(2 * i).min(2) {
+            2 => (METER_LIT[zone], '⣿'),
+            1 => (METER_LIT[zone], '⡇'),
+            _ if hold == Some(i) && 2 * i >= halves => (METER_HOLD, '⡇'),
+            _ => (METER_UNLIT[zone], '⣿'),
+        };
+        out.push_str(&style(colour, LCD_BG));
+        out.push(glyph);
+    }
     out
+}
+
+/// The volume bar: one cell per step, coloured from green through yellow to
+/// red along its length, with the percentage and the keys that move it.
+pub fn volume_bar(percent: u8) -> String {
+    let filled = usize::from(percent.min(100)) * VOLUME_CELLS / 100;
+    let mut out = String::new();
+    for i in 0..VOLUME_CELLS {
+        let along = (i + 1) as f32 / VOLUME_CELLS as f32;
+        let zone = if along > 0.85 {
+            2
+        } else if along > 0.6 {
+            1
+        } else {
+            0
+        };
+        if i < filled {
+            out.push_str(&style(METER_LIT[zone], GROOVE_BG));
+            out.push('⣿');
+        } else {
+            out.push_str(&style(UNLIT, GROOVE_BG));
+            out.push('⣀');
+        }
+    }
+    out
+}
+
+fn volume_row(percent: u8) -> String {
+    let frame = style(LABEL, FRAME_BG);
+    let mut row = Row::default();
+    row.put(&frame, " VOL ")
+        .put_styled(&volume_bar(percent), VOLUME_CELLS)
+        .put(&style(LCD_GREEN, LCD_BG), &format!("{percent:>4}%"))
+        .put(&style(UNLIT, FRAME_BG), "   ↑→ louder  ↓← softer  q stop");
+    row.pad_to(&frame, WIDTH);
+    row.text
 }
 
 /// A line under construction that knows how many columns it shows.
@@ -219,10 +386,14 @@ pub struct TuneInfo {
 pub struct Window {
     info: TuneInfo,
     analyzer: Analyzer,
-    /// Register snapshots, each tagged with the sample count fed when it was
-    /// taken, so the panel can show what the chip was doing at the moment
-    /// being heard rather than at the moment being rendered.
-    regs: VecDeque<(usize, Regs)>,
+    /// Register snapshots and block loudness, each tagged with the sample
+    /// count fed when it was taken, so the panel can show what the chip was
+    /// doing at the moment being heard rather than at the moment being
+    /// rendered.
+    blocks: VecDeque<(usize, Regs, Loudness)>,
+    meters: Meters,
+    /// The playback volume in percent, when the keys can change it.
+    volume: Option<u8>,
     fed: usize,
     drawn_lines: usize,
     last: Option<(Instant, f64)>,
@@ -237,7 +408,9 @@ impl Window {
         Self {
             info,
             analyzer,
-            regs: VecDeque::new(),
+            blocks: VecDeque::new(),
+            meters: Meters::default(),
+            volume: None,
             fed: 0,
             drawn_lines: 0,
             last: None,
@@ -245,19 +418,32 @@ impl Window {
         }
     }
 
+    /// Show a volume bar at `percent`, or none.
+    pub fn set_volume(&mut self, percent: Option<u8>) {
+        self.volume = percent;
+    }
+
     /// The next rendered samples, and the chip's registers after them.
     pub fn feed(&mut self, samples: &[f32], regs: Regs) {
         self.analyzer.feed(samples);
         self.fed += samples.len();
-        self.regs.push_back((self.fed, regs));
+        self.blocks
+            .push_back((self.fed, regs, Loudness::of(samples)));
     }
 
-    /// The registers as they stood at sample `at`.
-    fn regs_at(&mut self, at: usize) -> Regs {
-        while self.regs.len() > 1 && self.regs[0].0 < at {
-            self.regs.pop_front();
+    /// Catch up to sample `at`: the registers as they stood there, and the
+    /// loudest of the blocks heard since the previous call.
+    fn advance(&mut self, at: usize) -> (Regs, Loudness) {
+        let mut loudness = Loudness::default();
+        while self.blocks.len() > 1 && self.blocks[0].0 < at {
+            if let Some((_, _, l)) = self.blocks.pop_front() {
+                loudness = loudness.max(l);
+            }
         }
-        self.regs.front().map(|r| r.1).unwrap_or([0; 25])
+        match self.blocks.front() {
+            Some(&(_, regs, l)) => (regs, loudness.max(l)),
+            None => ([0; 25], loudness),
+        }
     }
 
     /// Redraw, unless the previous redraw was too recent and `force` is false.
@@ -277,7 +463,8 @@ impl Window {
         };
         self.last = Some((now, played));
         self.analyzer.update(dt.min(0.25));
-        let regs = self.regs_at((played * f64::from(self.info.sample_rate)) as usize);
+        let (regs, loudness) = self.advance((played * f64::from(self.info.sample_rate)) as usize);
+        self.meters.update(loudness, dt.min(0.25));
 
         let lines = self.render(played, length, stopped, &regs);
         let mut out = String::new();
@@ -319,6 +506,9 @@ impl Window {
 
         lines.push(blank());
         lines.push(self.seek_bar(played, length));
+        if let Some(percent) = self.volume {
+            lines.push(volume_row(percent));
+        }
         lines.push(blank());
         lines
     }
@@ -428,20 +618,26 @@ impl Window {
         }
         voices.put(&lit(mode & 0x80 != 0), "3OFF");
 
-        // The master volume and the filter cutoff.
-        let volume = f32::from(mode & 0x0f) / 15.0;
-        let cutoff = f32::from(u16::from(regs[21] & 7) | (u16::from(regs[22]) << 3)) / 2047.0;
-        let slider_cells = 14;
-        let mut sliders = Row::default();
-        sliders
-            .put(&frame, "VOL ")
-            .put_styled(&slider(volume, slider_cells), slider_cells)
-            .put(&frame, "   CUT ")
-            .put_styled(&slider(cutoff, slider_cells), slider_cells)
-            .put(&frame, "  RES ")
-            .put(&lcd, &format!("{:X}", regs[23] >> 4));
+        // The output level: an RMS meter with VU ballistics over a peak
+        // meter with a hold marker, each with its reading in dB.
+        let meter_cells = PANEL - 4 - 1 - 6;
+        let meter = |label: &str, level: f32, hold: Option<f32>, reading: f32| {
+            let mut row = Row::default();
+            row.put(&frame, label)
+                .put_styled(&vu_bar(level, hold, meter_cells), meter_cells)
+                .put(&frame, " ")
+                .put(&lcd, &format!("{:>3.0} dB", reading.max(METER_FLOOR_DB)));
+            row
+        };
+        let rms = meter("RMS ", self.meters.rms_db(), None, self.meters.rms_db());
+        let peak = meter(
+            "PK  ",
+            self.meters.peak_db(),
+            Some(self.meters.hold_db()),
+            self.meters.hold_db(),
+        );
 
-        let mut rows = vec![title, facts, voices, Row::default(), sliders];
+        let mut rows = vec![title, facts, voices, rms, peak];
         for row in &mut rows {
             row.pad_to(&frame, PANEL);
         }
@@ -449,21 +645,31 @@ impl Window {
     }
 
     /// The seek groove: braille track, gold where played, a silver thumb.
+    /// With no end in sight there is nothing to measure against, so the
+    /// groove stays empty.
     fn seek_bar(&self, played: f64, length: Length) -> String {
         let cells = WIDTH - 2;
-        let fraction = match length {
-            Length::Known(t) | Length::UntilSilence(t) => played / t,
-        };
-        let thumb_cells = 3;
-        let travel = cells - thumb_cells;
-        let at = (fraction.clamp(0.0, 1.0) * travel as f64).round() as usize;
         let frame = style(LABEL, FRAME_BG);
         let mut row = Row::default();
-        row.put(&frame, " ")
-            .put(&style(GOLD, GROOVE_BG), &"⠶".repeat(at))
-            .put(&style(SILVER, GROOVE_BG), &"⣿".repeat(thumb_cells))
-            .put(&style(UNLIT, GROOVE_BG), &"⠤".repeat(travel - at))
-            .put(&frame, " ");
+        row.put(&frame, " ");
+        let end = match length {
+            Length::Known(t) | Length::UntilSilence(Some(t)) => Some(t),
+            Length::UntilSilence(None) => None,
+        };
+        match end {
+            Some(t) => {
+                let thumb_cells = 3;
+                let travel = cells - thumb_cells;
+                let at = ((played / t).clamp(0.0, 1.0) * travel as f64).round() as usize;
+                row.put(&style(GOLD, GROOVE_BG), &"⠶".repeat(at))
+                    .put(&style(SILVER, GROOVE_BG), &"⣿".repeat(thumb_cells))
+                    .put(&style(UNLIT, GROOVE_BG), &"⠤".repeat(travel - at));
+            }
+            None => {
+                row.put(&style(UNLIT, GROOVE_BG), &"⠤".repeat(cells));
+            }
+        }
+        row.put(&frame, " ");
         row.text
     }
 }
@@ -502,6 +708,14 @@ mod tests {
             },
             0,
         )
+    }
+
+    #[test]
+    fn the_volume_bar_fills_one_cell_per_step() {
+        let bar = |p| visible(&volume_bar(p));
+        assert_eq!(bar(0), "⣀".repeat(VOLUME_CELLS));
+        assert_eq!(bar(100), "⣿".repeat(VOLUME_CELLS));
+        assert_eq!(bar(25), format!("{}{}", "⣿".repeat(5), "⣀".repeat(15)));
     }
 
     #[test]
@@ -545,6 +759,14 @@ mod tests {
         regs[24] = 0x1f;
         w.feed(&vec![0.1; 9000], regs);
         let lines = w.render(51.0, Length::Known(198.0), false, &regs);
+        let endless = w.render(51.0, Length::UntilSilence(None), false, &regs);
+        assert_eq!(visible(&endless[8]).chars().count(), WIDTH);
+        w.set_volume(Some(35));
+        let with_volume = w.render(51.0, Length::Known(198.0), false, &regs);
+        assert_eq!(with_volume.len(), 11);
+        let row = visible(&with_volume[9]);
+        assert_eq!(row.chars().count(), WIDTH, "{row:?}");
+        assert!(row.contains("35%"));
         assert_eq!(lines.len(), 10);
         for line in &lines {
             assert_eq!(visible(line).chars().count(), WIDTH, "{:?}", visible(line));
@@ -563,7 +785,69 @@ mod tests {
         second[24] = 0x0f;
         w.feed(&[0.0; 100], first);
         w.feed(&[0.0; 100], second);
-        assert_eq!(w.regs_at(50)[24], 0x05);
-        assert_eq!(w.regs_at(150)[24], 0x0f);
+        assert_eq!(w.advance(50).0[24], 0x05);
+        assert_eq!(w.advance(150).0[24], 0x0f);
+    }
+
+    #[test]
+    fn advancing_reports_the_loudest_block_passed() {
+        let mut w = window();
+        w.feed(&[0.5; 100], [0; 25]);
+        w.feed(&[0.1; 100], [0; 25]);
+        w.feed(&[0.0; 100], [0; 25]);
+        let (_, l) = w.advance(250);
+        assert_eq!(l.peak, 0.5);
+        // Nothing louder since: only the current, silent block.
+        assert_eq!(w.advance(250).1, Loudness::default());
+    }
+
+    #[test]
+    fn loudness_of_a_square_wave() {
+        let l = Loudness::of(&[0.5, -0.5, 0.5, -0.5]);
+        assert!((l.rms - 0.5).abs() < 1e-6 && l.peak == 0.5);
+        assert_eq!(Loudness::of(&[]), Loudness::default());
+    }
+
+    #[test]
+    fn the_rms_needle_takes_about_a_vu_time_constant_to_rise() {
+        let mut m = Meters::default();
+        m.update(
+            Loudness {
+                rms: 1.0,
+                peak: 1.0,
+            },
+            VU_SECONDS,
+        );
+        // One time constant: 63% of the way there.
+        assert!((m.rms - 0.632).abs() < 0.01, "{}", m.rms);
+        assert_eq!(m.peak_db(), 0.0);
+    }
+
+    #[test]
+    fn the_peak_falls_and_the_hold_waits_before_sinking() {
+        let mut m = Meters::default();
+        m.update(
+            Loudness {
+                rms: 0.0,
+                peak: 1.0,
+            },
+            0.1,
+        );
+        m.update(Loudness::default(), 0.5);
+        assert!((m.peak_db() + 12.0).abs() < 1e-3, "{}", m.peak_db());
+        assert_eq!(m.hold_db(), 0.0);
+        m.update(Loudness::default(), 0.6);
+        assert!(m.hold_db() < 0.0 && m.hold_db() >= m.peak_db());
+    }
+
+    #[test]
+    fn the_meter_lights_half_cells_and_marks_the_hold() {
+        let glyphs = |s: String| -> String { visible(&s) };
+        // Four cells over 48 dB: 12 dB a cell, 6 dB a half.
+        assert_eq!(glyphs(vu_bar(METER_FLOOR_DB, None, 4)), "⣿⣿⣿⣿");
+        assert_eq!(glyphs(vu_bar(-30.0, None, 4)), "⣿⡇⣿⣿");
+        assert_eq!(glyphs(vu_bar(-30.0, Some(-3.0), 4)), "⣿⡇⣿⡇");
+        let full = vu_bar(0.0, None, 4);
+        assert!(full.contains(&format!("38;5;{}", METER_LIT[2])));
     }
 }

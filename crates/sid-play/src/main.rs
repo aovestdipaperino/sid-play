@@ -14,19 +14,23 @@
 //!
 //! Without `--seconds` the tune plays to its end: the length HVSC's
 //! `Songlengths.md5` gives for it (found above the tune, or named with
-//! `--songlengths`), or else until it has been silent for a few seconds, capped
-//! at ten minutes. On a terminal, a player window drawn in braille runs on
-//! stderr; `--quiet` turns it off.
+//! `--songlengths`), or else until it has been silent for a few seconds (capped
+//! at ten minutes for a WAV render, uncapped when playing live). On a terminal,
+//! a player window drawn in braille runs on stderr; `--quiet` turns it off.
 //!
 //! `--sink audio` plays through the default output device and needs a build
-//! with `--features playback`; `--out` applies only to `--sink wav`.
+//! with `--features playback`; `--out` applies only to `--sink wav`. While it
+//! plays, the arrow keys move the volume and q, Esc or Ctrl-C stop.
 
 use mos6510::{Bus, Cpu};
 use mos6581::{Model, Sid};
 use sid_play::display::Length;
-use sid_play::sink::{SampleFormat, Sink, WavSink, WavSpec};
+use sid_play::sink::{SampleFormat, Sink, Volume, WavSink, WavSpec};
 use sid_play::songlength;
 use sid_play::winamp::{Regs, TuneInfo, Window};
+
+#[cfg(feature = "playback")]
+mod keys;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -44,8 +48,9 @@ const SILENCE_SECONDS: f64 = 3.0;
 const NEVER_HEARD_SECONDS: f64 = 10.0;
 /// The quietest sample peak that still counts as sound: about -54 dBFS.
 const SILENCE_LEVEL: f32 = 0.002;
-/// The longest an unknown-length tune plays; most loop forever.
-const MAX_SECONDS: f64 = 600.0;
+/// The longest an unknown-length tune renders to a WAV file; most loop
+/// forever. Live playback has no cap and runs until silence or Ctrl-C.
+const MAX_WAV_SECONDS: f64 = 600.0;
 
 /// Where the harness put its own small routines. A tune loaded at $E000
 /// expects the whole top of memory as RAM, so these cannot live at a fixed
@@ -1071,15 +1076,16 @@ where
     }
 }
 
+/// The live sink, and a handle on its volume.
 #[cfg(feature = "playback")]
-fn open_audio() -> Result<DynSink, Box<dyn Error>> {
-    Ok(Box::new(BoxErr(sid_play::sink::AudioSink::open(
-        RATE as u32,
-    )?)))
+fn open_audio() -> Result<(DynSink, Volume), Box<dyn Error>> {
+    let sink = sid_play::sink::AudioSink::open(RATE as u32)?;
+    let volume = sink.volume();
+    Ok((Box::new(BoxErr(sink)), volume))
 }
 
 #[cfg(not(feature = "playback"))]
-fn open_audio() -> Result<DynSink, Box<dyn Error>> {
+fn open_audio() -> Result<(DynSink, Volume), Box<dyn Error>> {
     Err("this build has no audio output; rebuild with --features playback".into())
 }
 
@@ -1543,11 +1549,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some(s) => Length::Known(s),
         None => match song_length(opts.songlengths.as_deref(), &path, &bytes, loaded.song)? {
             Some(s) => Length::Known(s),
-            None => Length::UntilSilence(MAX_SECONDS),
+            None => Length::UntilSilence(match opts.sink {
+                SinkKind::Wav => Some(MAX_WAV_SECONDS),
+                SinkKind::Audio => None,
+            }),
         },
     };
     let total = match length {
-        Length::Known(s) | Length::UntilSilence(s) => (s * RATE) as usize,
+        Length::Known(s) | Length::UntilSilence(Some(s)) => (s * RATE) as usize,
+        Length::UntilSilence(None) => usize::MAX,
     };
     let silence_after = (SILENCE_SECONDS * RATE) as usize;
     let never_heard_after = (NEVER_HEARD_SECONDS * RATE) as usize;
@@ -1579,17 +1589,35 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
         (window, delay)
     });
-    let mut sink: DynSink = match opts.sink {
-        SinkKind::Wav => Box::new(BoxErr(WavSink::create(
-            &opts.out,
-            WavSpec {
-                sample_rate: RATE as u32,
-                channels: 1,
-                format: SampleFormat::Pcm16,
-            },
-        )?)),
-        SinkKind::Audio => open_audio()?,
+    // Only live playback has a volume to turn.
+    let (mut sink, volume): (DynSink, Option<Volume>) = match opts.sink {
+        SinkKind::Wav => (
+            Box::new(BoxErr(WavSink::create(
+                &opts.out,
+                WavSpec {
+                    sample_rate: RATE as u32,
+                    channels: 1,
+                    format: SampleFormat::Pcm16,
+                },
+            )?)),
+            None,
+        ),
+        SinkKind::Audio => {
+            let (sink, volume) = open_audio()?;
+            (sink, Some(volume))
+        }
     };
+    // The keys work while the window is up and someone can type at it.
+    #[cfg(feature = "playback")]
+    let mut control = match (&volume, &mut screen) {
+        (Some(volume), Some((window, _))) if std::io::stdin().is_terminal() => {
+            window.set_volume(Some(volume.get()));
+            Some((keys::Keys::open()?, volume.clone()))
+        }
+        _ => None,
+    };
+    #[cfg(not(feature = "playback"))]
+    let _ = &volume;
 
     let mut written = 0usize;
     let mut cycles = 0u64;
@@ -1631,6 +1659,37 @@ fn run() -> Result<(), Box<dyn Error>> {
                 false,
             )?;
         }
+        #[cfg(feature = "playback")]
+        if let Some((keys, volume)) = control.as_mut() {
+            use sid_play::winamp::VOLUME_STEP;
+            let mut stop = false;
+            let mut changed = false;
+            for command in keys.poll()? {
+                match command {
+                    keys::Command::Louder => {
+                        volume.set(volume.get().saturating_add(VOLUME_STEP));
+                        changed = true;
+                    }
+                    keys::Command::Quieter => {
+                        volume.set(volume.get().saturating_sub(VOLUME_STEP));
+                        changed = true;
+                    }
+                    keys::Command::Stop => stop = true,
+                }
+            }
+            if changed && let Some((window, delay)) = screen.as_mut() {
+                window.set_volume(Some(volume.get()));
+                window.draw(
+                    written.saturating_sub(*delay) as f64 / RATE,
+                    length,
+                    false,
+                    true,
+                )?;
+            }
+            if stop {
+                break;
+            }
+        }
         harness.audio.clear();
         if matches!(length, Length::UntilSilence(_))
             && ((sounded && quiet_run >= silence_after)
@@ -1640,6 +1699,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     sink.finish()?;
+    // Back to a normal terminal before the last frame and the summary.
+    #[cfg(feature = "playback")]
+    drop(control);
     if let Some((screen, _)) = screen.as_mut() {
         screen.draw(written as f64 / RATE, length, true, true)?;
     }

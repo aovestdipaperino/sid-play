@@ -347,12 +347,57 @@ impl Ring {
 /// immediate. It is also how far the listener lags the render.
 pub const LIVE_BUFFER_SECONDS: f64 = 0.35;
 
+/// A playback volume shared with the audio callback, so a change is heard at
+/// once rather than after the samples already queued. Cloning gives another
+/// handle on the same volume.
+#[derive(Debug, Clone)]
+pub struct Volume(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl Volume {
+    /// The most `set` accepts, as a percentage.
+    pub const MAX: u8 = 100;
+
+    /// At full volume.
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+            u32::from(Self::MAX),
+        )))
+    }
+
+    /// The volume as a percentage, 0 to 100.
+    pub fn get(&self) -> u8 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) as u8
+    }
+
+    /// Set the volume, as a percentage; values past 100 are clamped.
+    pub fn set(&self, percent: u8) {
+        self.0.store(
+            u32::from(percent.min(Self::MAX)),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// The factor samples are scaled by. Loudness is heard roughly
+    /// logarithmically, so the factor is the square of the percentage, which
+    /// spreads the steps more evenly to the ear than a straight line.
+    pub fn gain(&self) -> f32 {
+        let f = f32::from(self.get()) / f32::from(Self::MAX);
+        f * f
+    }
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(feature = "playback")]
 pub use audio::{AudioError, AudioSink};
 
 #[cfg(feature = "playback")]
 mod audio {
-    use super::{Latch, Ring, Sink, Stop, interleave};
+    use super::{Latch, Ring, Sink, Stop, Volume, interleave};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, Sample, SampleFormat, SizedSample};
     use std::fmt;
@@ -464,6 +509,7 @@ mod audio {
         /// The largest buffer, in frames, the device has asked for so far.
         period: Arc<AtomicUsize>,
         sample_rate: u32,
+        volume: Volume,
     }
 
     impl AudioSink {
@@ -514,16 +560,23 @@ mod audio {
             let ring = Arc::new(Ring::new(capacity));
             let failed = Arc::new(Latch::new());
             let period = Arc::new(AtomicUsize::new(0));
+            let volume = Volume::new();
+            let shared = Shared {
+                ring: &ring,
+                failed: &failed,
+                period: &period,
+                volume: &volume,
+            };
 
             let stream = match format {
-                SampleFormat::F32 => build::<f32>(&device, config, &ring, &failed, &period),
-                SampleFormat::I16 => build::<i16>(&device, config, &ring, &failed, &period),
-                SampleFormat::U16 => build::<u16>(&device, config, &ring, &failed, &period),
-                SampleFormat::I32 => build::<i32>(&device, config, &ring, &failed, &period),
-                SampleFormat::F64 => build::<f64>(&device, config, &ring, &failed, &period),
-                SampleFormat::U32 => build::<u32>(&device, config, &ring, &failed, &period),
-                SampleFormat::I8 => build::<i8>(&device, config, &ring, &failed, &period),
-                SampleFormat::U8 => build::<u8>(&device, config, &ring, &failed, &period),
+                SampleFormat::F32 => build::<f32>(&device, config, shared),
+                SampleFormat::I16 => build::<i16>(&device, config, shared),
+                SampleFormat::U16 => build::<u16>(&device, config, shared),
+                SampleFormat::I32 => build::<i32>(&device, config, shared),
+                SampleFormat::F64 => build::<f64>(&device, config, shared),
+                SampleFormat::U32 => build::<u32>(&device, config, shared),
+                SampleFormat::I8 => build::<i8>(&device, config, shared),
+                SampleFormat::U8 => build::<u8>(&device, config, shared),
                 // `FORMATS` admits nothing else.
                 other => Err(cpal::Error::with_message(
                     cpal::ErrorKind::UnsupportedConfig,
@@ -539,7 +592,14 @@ mod audio {
                 failed,
                 period,
                 sample_rate,
+                volume,
             })
+        }
+
+        /// A handle on the playback volume, for changing it while the tune
+        /// plays.
+        pub fn volume(&self) -> Volume {
+            self.volume.clone()
         }
 
         /// The error the device reported, if any. Sticky: the failure stays
@@ -550,20 +610,28 @@ mod audio {
         }
     }
 
+    /// What the sink shares with its stream's callbacks.
+    #[derive(Clone, Copy)]
+    struct Shared<'a> {
+        ring: &'a Arc<Ring>,
+        failed: &'a Arc<Latch<cpal::Error>>,
+        period: &'a Arc<AtomicUsize>,
+        volume: &'a Volume,
+    }
+
     fn build<T>(
         device: &cpal::Device,
         config: cpal::StreamConfig,
-        ring: &Arc<Ring>,
-        failed: &Arc<Latch<cpal::Error>>,
-        period: &Arc<AtomicUsize>,
+        shared: Shared<'_>,
     ) -> Result<cpal::Stream, cpal::Error>
     where
         T: SizedSample + Sample + FromSample<f32>,
     {
         let channels = usize::from(config.channels).max(1);
-        let ring = Arc::clone(ring);
-        let period_cb = Arc::clone(period);
-        let failed = Arc::clone(failed);
+        let ring = Arc::clone(shared.ring);
+        let period_cb = Arc::clone(shared.period);
+        let failed = Arc::clone(shared.failed);
+        let volume = shared.volume.clone();
         let mut scratch: Vec<f32> = Vec::new();
         device.build_output_stream(
             config,
@@ -574,6 +642,12 @@ mod audio {
                     scratch.resize(frames, 0.0);
                 }
                 let n = ring.drain_into(&mut scratch[..frames]);
+                let gain = volume.gain();
+                if gain != 1.0 {
+                    for s in &mut scratch[..n] {
+                        *s *= gain;
+                    }
+                }
                 interleave(
                     &scratch[..n],
                     channels,
@@ -637,6 +711,21 @@ mod audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volume_is_shared_clamped_and_squared() {
+        let v = Volume::new();
+        let other = v.clone();
+        assert_eq!(v.get(), 100);
+        assert_eq!(v.gain(), 1.0);
+        other.set(50);
+        assert_eq!(v.get(), 50);
+        assert_eq!(v.gain(), 0.25);
+        v.set(250);
+        assert_eq!(other.get(), 100);
+        v.set(0);
+        assert_eq!(v.gain(), 0.0);
+    }
     use std::io::Read;
 
     fn temp(name: &str) -> std::path::PathBuf {

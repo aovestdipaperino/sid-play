@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-10
 
 ### Added
 
@@ -8,20 +8,29 @@
   `Songlengths.md5`, found in `DOCUMENTS/` above the tune or named with
   `--songlengths FILE`, keyed by the file's MD5 (computed in-crate, no new
   dependency). A tune the database does not list ends after 3 s of silence, or
-  10 s if it never sounds, capped at 10 minutes. A known length is rendered to
-  the exact sample; before, the last 4096-sample block could overshoot it.
+  10 s if it never sounds. Live playback (`--sink audio`) has no cap and runs
+  until silence or until stopped; a WAV render is capped at 10 minutes. A
+  known length is rendered to the exact sample; before, the last 4096-sample
+  block could overshoot it.
 - The PSID header's name, author and released fields are parsed for the
   display's title line.
 - On a terminal, a player window in the style of a classic desktop MP3 player
   runs on stderr. A black LCD holds a large seven-segment clock and a 20-band
   spectrum, both drawn in braille. Beside it are a scrolling title, the rate,
   chip, clock and song in lit boxes, each voice's gate and waveforms, the
-  filter mode, and sliders that follow the tune's master volume and filter
-  cutoff. A braille seek groove runs along the bottom. The chip's registers
-  are snapshotted per block and shown at the moment heard, not the moment
+  filter mode, and a pair of LED-style VU meters on the output: RMS with VU
+  ballistics (300 ms), and peak with a one-second hold marker, each with its
+  reading in dBFS. A braille seek groove runs along the bottom. The chip's
+  registers are snapshotted per block and shown at the moment heard, not the moment
   rendered: under `--sink audio` everything lags the render by the output
   buffer (`sink::LIVE_BUFFER_SECONDS`). `--quiet` turns the window off; it is
   never drawn when stderr is not a terminal.
+- Under `--sink audio`, a volume bar under the seek groove, moved in 5% steps
+  by the arrow keys (up and right louder, down and left softer); q, Esc and
+  Ctrl-C stop the tune. The gain (the square of the percentage) is applied in
+  the device callback, so changes skip the output buffer. The keys are read
+  with `crossterm`, a new optional dependency enabled by `playback`; the
+  default build gains nothing.
 
 ### Changed
 

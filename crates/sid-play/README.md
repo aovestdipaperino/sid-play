@@ -28,15 +28,40 @@ cargo run --release -p sid-play --features playback --bin render -- tune.sid --s
 
 `--sink wav` (the default) writes the file named by `--out`; `--sink audio`
 plays through the default output device and ignores `--out`. It needs the
-`playback` feature, the only one, which pulls in `cpal`; without it the default
-build has no dependencies besides `mos6510` and `mos6581`. `--seconds` bounds
-the length either way.
+`playback` feature, the only one, which pulls in `cpal` for the device and
+`crossterm` for the keyboard; without it the default build has no dependencies
+besides `mos6510` and `mos6581`.
+
+Without `--seconds` a tune plays to its end. The length comes from HVSC's
+`DOCUMENTS/Songlengths.md5`, found in the directories above the tune or named
+with `--songlengths FILE`. A tune it does not list plays until it has been
+silent for three seconds: with no other limit when played live, so a tune that
+loops forever plays until it is stopped, and for at most ten minutes when
+rendered to a WAV file.
 
 `--subsong N` selects a subsong (0-based). `--trace` prints diagnostics about
 where the tune ran, what it read and which chip registers it wrote. `--ntsc`
 uses the 60 Hz frame clock. `--poweron FILE` starts the tune from a 1024-byte
 RAM image read from FILE instead of the built-in one. `--probe` prints the
 resolved header and exits.
+
+## The player window
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/aovestdipaperino/sid-play/main/docs/images/player.gif" alt="The sid-play terminal window playing The Last Ninja" width="720">
+</p>
+
+On a terminal, `render` draws a player window on stderr in the style of a
+classic desktop MP3 player, most of it in Unicode braille: a large
+seven-segment clock and a 20-band spectrum analyser on a black LCD, a scrolling
+title, the rate, chip, video standard and song in lit boxes, each voice's gate
+and waveforms, the filter mode, LED-style VU meters for the output (RMS with VU
+ballistics, peak with a hold marker) and a seek groove. Under `--sink audio` it
+lags the render by the output buffer, so it shows what is being heard, and it
+adds a volume bar: the up and right arrows raise the volume, down and left
+lower it, in 5% steps, and q, Esc or Ctrl-C stop the tune. The window needs a
+terminal at least 72 columns wide; `--quiet` turns it off, and it is never
+drawn when stderr is not a terminal.
 
 ## Fidelity
 
