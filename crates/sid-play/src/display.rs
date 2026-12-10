@@ -73,6 +73,10 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 /// Turns the most recent samples into per-band levels between 0 and 1.
 pub struct Analyzer {
     window: Vec<f32>,
+    /// FFT scratch, reused across updates and zeroed at the start of each one
+    /// rather than reallocated: `update` runs on the render thread every redraw.
+    re: Vec<f32>,
+    im: Vec<f32>,
     /// Inclusive FFT bin range of each band, low to high.
     bands: Vec<(usize, usize)>,
     /// What the display shows: rises at once, falls at `FALL_PER_SECOND`.
@@ -114,6 +118,8 @@ impl Analyzer {
             .collect();
         Self {
             window,
+            re: vec![0.0; FFT_SIZE],
+            im: vec![0.0; FFT_SIZE],
             bands: ranges,
             levels: vec![0.0; bands],
             peaks: vec![0.0; bands],
@@ -143,17 +149,17 @@ impl Analyzer {
     pub fn update(&mut self, dt: f32) {
         let end = self.history.len().saturating_sub(self.delay);
         let start = end.saturating_sub(FFT_SIZE);
-        let mut re = vec![0.0f32; FFT_SIZE];
-        let mut im = vec![0.0f32; FFT_SIZE];
+        self.re.fill(0.0);
+        self.im.fill(0.0);
         for (k, s) in self.history.range(start..end).enumerate() {
-            re[k] = s * self.window[k];
+            self.re[k] = s * self.window[k];
         }
-        fft(&mut re, &mut im);
+        fft(&mut self.re, &mut self.im);
         // A full-scale sine under a Hann window peaks at N/4 in its bin.
         let scale = 4.0 / FFT_SIZE as f32;
         for (b, &(lo, hi)) in self.bands.iter().enumerate() {
             let amp = (lo..=hi)
-                .map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt() * scale)
+                .map(|k| (self.re[k] * self.re[k] + self.im[k] * self.im[k]).sqrt() * scale)
                 .fold(0.0f32, f32::max);
             let db = 20.0 * amp.max(1e-9).log10();
             let target = ((db + FLOOR_DB) / (FLOOR_DB - CEILING_DB)).clamp(0.0, 1.0);

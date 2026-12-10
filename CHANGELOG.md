@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.3 - 2026-12-10
+
+### Changed
+
+- The spectrum analyzer keeps its FFT scratch buffers instead of allocating
+  two 32 KB vectors on every redraw, taking that heap churn off the thread
+  that renders audio.
+
 ## 1.2.2 - 2026-12-10
 
 ### Changed
