@@ -1,19 +1,20 @@
 //! Keyboard control while a tune plays live: up and down change the volume,
-//! left and right move to the previous and next song when tapped and rewind
-//! or fast-forward while held, space pauses and resumes, and q, Esc or Ctrl-C
-//! stop the tune.
+//! a short press on left or right moves to the previous or next song, a long
+//! one (750 ms or more) starts or stops a rewind or fast-forward, space pauses
+//! and resumes, and q, Esc or Ctrl-C stop the tune.
 //!
 //! Reading single key presses needs the terminal in raw mode, which also stops
 //! Ctrl-C from raising a signal; that is why Ctrl-C is handled here as a key.
 //! [`Keys`] is a guard: dropping it puts the terminal back, on every exit path
 //! including an error or a panic.
 //!
-//! Telling a tap from a hold needs to know when a key is let go. A terminal
-//! that speaks the kitty keyboard protocol (kitty, WezTerm, Ghostty, foot,
-//! recent iTerm2) and the Windows console report releases. Most others,
-//! Terminal.app among them, report only presses, so there a hold shows as the
-//! keyboard's auto-repeat: a second press after the repeat delay, then a quick
-//! stream of them. [`Arrows`] reads both.
+//! Telling a short press from a long one needs to know when a key is let go.
+//! Terminals that speak the kitty keyboard protocol are asked to report
+//! releases, and the Windows console always does, but a terminal's answer to
+//! that request is not trusted: some say yes and never send one. Until a
+//! release has actually arrived, a key counts as down while the keyboard's
+//! auto-repeat keeps coming (a second press after the repeat delay, then a
+//! quick stream). [`Arrows`] reads both.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -36,41 +37,41 @@ pub enum Direction {
 pub enum Command {
     Louder,
     Quieter,
-    /// A tap on left: back to the start of the song, or to the song before
-    /// (see `run`).
+    /// A short press on left: back to the start of the song, or to the song
+    /// before (see `run`).
     Previous,
-    /// A tap on right.
+    /// A short press on right.
     Next,
-    /// An arrow is being held: rewind or fast-forward until `ScrubEnd`.
+    /// A long press: start rewinding or fast-forwarding, or stop.
     Scrub(Direction),
-    ScrubEnd,
     Pause,
     Stop,
 }
 
+/// A press held this long is a long press.
+const LONG_PRESS: Duration = Duration::from_millis(750);
 /// Without release reports: how long after the last press with no other
-/// before taps are acted on. It has to outlast the keyboard's repeat delay,
-/// or the first auto-repeat of a hold would read as a second tap; 660 ms is
-/// X11's default, the longest in common use. Once a hold has been seen the
-/// real delay is known and this shrinks to fit it (see `Arrows::learn`).
+/// before a short press is acted on. It has to outlast the keyboard's repeat
+/// delay, or the first auto-repeat of a held key would read as a second
+/// press; 660 ms is X11's default, the longest in common use. Once a held key
+/// has shown the real delay this shrinks to fit it (see `Arrows::learn`).
 const TAP_SETTLE: Duration = Duration::from_millis(700);
 /// The shortest settle `learn` allows.
 const MIN_SETTLE: Duration = Duration::from_millis(250);
 /// Presses this close together after the first are auto-repeat. Repeats come
 /// every 30-100 ms; the extra allows for presses being read in batches.
 const REPEAT_GAP: Duration = Duration::from_millis(200);
-/// Without release reports: a hold ends when the repeats stop for this long.
+/// Without release reports: a held key is let go once its repeats have
+/// stopped for this long.
 const RELEASE_GAP: Duration = Duration::from_millis(250);
-/// With release reports: a key down this long is held, repeats or not.
-const HOLD_AFTER: Duration = Duration::from_millis(400);
 
 /// Where the left and right arrows stand between key events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArrowState {
     Idle,
-    /// Pressed, not yet known to be a tap or a hold. `presses` counts quick
-    /// taps not yet acted on; `first` and `last` are when the first and the
-    /// latest arrived, and `second` how long after the first the second did.
+    /// Pressed, not yet known to be held. `presses` counts quick presses not
+    /// yet acted on; `first` and `last` are when the first and the latest
+    /// arrived, and `second` how long after the first the second did.
     Pressed {
         direction: Direction,
         presses: u32,
@@ -78,19 +79,28 @@ enum ArrowState {
         last: Instant,
         second: Option<Duration>,
     },
-    /// Held: scrubbing. `last` is when the latest press or repeat arrived.
+    /// Known to be held down since `since`, not yet for `LONG_PRESS`; `last`
+    /// is when the latest repeat arrived.
     Held {
+        direction: Direction,
+        since: Instant,
+        last: Instant,
+    },
+    /// A long press that has been acted on, waiting for the key to come up
+    /// so its repeats do nothing more.
+    Spent {
         direction: Direction,
         last: Instant,
     },
 }
 
-/// Turns arrow key events, with the times they were read, into taps and
-/// holds.
+/// Turns arrow key events, with the times they were read, into short and
+/// long presses.
 #[derive(Debug)]
 struct Arrows {
     state: ArrowState,
-    /// Whether the terminal reports releases (and marks repeats).
+    /// Whether a release has ever arrived: only then is a key known to be
+    /// down until its release, rather than while it repeats.
     releases: bool,
     settle: Duration,
 }
@@ -115,16 +125,14 @@ impl Arrows {
                 last,
                 second,
             } if d == direction => {
-                let streaming = !self.releases
-                    && presses >= 2
-                    && now.saturating_duration_since(last) <= REPEAT_GAP;
+                let streaming = presses >= 2 && now.saturating_duration_since(last) <= REPEAT_GAP;
                 if repeat || streaming {
-                    if let (false, 2, Some(delay)) = (self.releases, presses, second) {
+                    if let (2, Some(delay)) = (presses, second) {
                         self.learn(delay);
                     }
-                    out.push(Command::Scrub(direction));
                     ArrowState::Held {
                         direction,
+                        since: first,
                         last: now,
                     }
                 } else {
@@ -137,7 +145,28 @@ impl Arrows {
                     }
                 }
             }
-            ArrowState::Held { direction: d, .. } if d == direction => ArrowState::Held {
+            ArrowState::Held {
+                direction: d,
+                since,
+                ..
+            } if d == direction => {
+                // Without release reports, still repeating past the mark is
+                // what shows the key was not let go before it.
+                if !self.releases && now.saturating_duration_since(since) >= LONG_PRESS {
+                    out.push(Command::Scrub(direction));
+                    ArrowState::Spent {
+                        direction,
+                        last: now,
+                    }
+                } else {
+                    ArrowState::Held {
+                        direction,
+                        since,
+                        last: now,
+                    }
+                }
+            }
+            ArrowState::Spent { direction: d, .. } if d == direction => ArrowState::Spent {
                 direction,
                 last: now,
             },
@@ -154,10 +183,13 @@ impl Arrows {
         };
     }
 
-    /// The arrow came up (only from a terminal that reports releases).
+    /// The arrow came up: from here on the terminal is known to say so.
     fn release(&mut self, direction: Direction, out: &mut Vec<Command>) {
+        self.releases = true;
         match self.state {
-            ArrowState::Pressed { direction: d, .. } | ArrowState::Held { direction: d, .. }
+            ArrowState::Pressed { direction: d, .. }
+            | ArrowState::Held { direction: d, .. }
+            | ArrowState::Spent { direction: d, .. }
                 if d == direction =>
             {
                 self.settle_now(out);
@@ -166,10 +198,11 @@ impl Arrows {
         }
     }
 
-    /// Time passed with no arrow event: a quiet spell settles taps and ends a
-    /// hold whose repeats stopped; with release reports, a key down long
-    /// enough becomes a hold.
+    /// Time passed with no arrow event: a key down for `LONG_PRESS` is a long
+    /// press, and without release reports a quiet spell settles short
+    /// presses and lets go of a key whose repeats stopped.
     fn tick(&mut self, now: Instant, out: &mut Vec<Command>) {
+        let since = |t: Instant| now.saturating_duration_since(t);
         match self.state {
             ArrowState::Idle => {}
             ArrowState::Pressed {
@@ -179,46 +212,62 @@ impl Arrows {
                 ..
             } => {
                 if self.releases {
-                    if now.saturating_duration_since(first) >= HOLD_AFTER {
-                        out.push(Command::Scrub(direction));
-                        self.state = ArrowState::Held {
-                            direction,
-                            last: now,
-                        };
+                    if since(first) >= LONG_PRESS {
+                        self.long(direction, now, out);
                     }
-                } else if now.saturating_duration_since(last) >= self.settle {
+                } else if since(last) >= self.settle {
                     self.settle_now(out);
                 }
             }
-            ArrowState::Held { last, .. } => {
-                if !self.releases && now.saturating_duration_since(last) >= RELEASE_GAP {
+            ArrowState::Held {
+                direction,
+                since: from,
+                last,
+            } => {
+                if self.releases {
+                    if since(from) >= LONG_PRESS {
+                        self.long(direction, now, out);
+                    }
+                } else if since(last) >= RELEASE_GAP {
+                    // Let go before it was long.
                     self.settle_now(out);
+                }
+            }
+            ArrowState::Spent { last, .. } => {
+                if !self.releases && since(last) >= RELEASE_GAP {
+                    self.state = ArrowState::Idle;
                 }
             }
         }
     }
 
-    /// Act on the arrows now, as another key is about to be: pending taps
-    /// are taken, a hold ends.
+    fn long(&mut self, direction: Direction, now: Instant, out: &mut Vec<Command>) {
+        out.push(Command::Scrub(direction));
+        self.state = ArrowState::Spent {
+            direction,
+            last: now,
+        };
+    }
+
+    /// Act on the arrows now, as another key is about to be: pending short
+    /// presses are taken, and a held key that was not yet long is one more.
     fn settle_now(&mut self, out: &mut Vec<Command>) {
+        let tap = |direction| match direction {
+            Direction::Back => Command::Previous,
+            Direction::Forward => Command::Next,
+        };
         match self.state {
-            ArrowState::Idle => {}
+            ArrowState::Idle | ArrowState::Spent { .. } => {}
             ArrowState::Pressed {
                 direction, presses, ..
-            } => {
-                let tap = match direction {
-                    Direction::Back => Command::Previous,
-                    Direction::Forward => Command::Next,
-                };
-                out.extend(std::iter::repeat_n(tap, presses as usize));
-            }
-            ArrowState::Held { .. } => out.push(Command::ScrubEnd),
+            } => out.extend(std::iter::repeat_n(tap(direction), presses as usize)),
+            ArrowState::Held { direction, .. } => out.push(tap(direction)),
         }
         self.state = ArrowState::Idle;
     }
 
-    /// A hold just showed the keyboard's repeat delay: settle taps a little
-    /// after it rather than after the longest delay in use.
+    /// A held key just showed the keyboard's repeat delay: settle short
+    /// presses a little after it rather than after the longest delay in use.
     fn learn(&mut self, delay: Duration) {
         self.settle = (delay + Duration::from_millis(150)).clamp(MIN_SETTLE, TAP_SETTLE);
     }
@@ -234,7 +283,8 @@ pub struct Keys {
 impl Keys {
     pub fn open() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        // Windows always reports releases; elsewhere ask for them.
+        // Windows always reports releases; elsewhere ask for them, though the
+        // answer is not relied on (see `Arrows::releases`).
         let enhanced = !cfg!(windows) && terminal::supports_keyboard_enhancement().unwrap_or(false);
         if enhanced {
             execute!(
@@ -246,14 +296,14 @@ impl Keys {
             )?;
         }
         Ok(Self {
-            arrows: Arrows::new(enhanced || cfg!(windows)),
+            arrows: Arrows::new(cfg!(windows)),
             enhanced,
         })
     }
 
     /// Every command the keys gave since the last call, without waiting for
     /// more. Call it often (every 100 ms or so) even when nothing is typed:
-    /// taps and the end of a hold are only known once time has passed.
+    /// short and long presses are only known once time has passed.
     pub fn poll(&mut self) -> io::Result<Vec<Command>> {
         let mut commands = Vec::new();
         while event::poll(Duration::ZERO)? {
@@ -317,8 +367,6 @@ mod tests {
     use Command::*;
     use Direction::*;
 
-    /// Feeds `Arrows` a script of (milliseconds, event) and ticks every 20 ms
-    /// in between, as the player's loop does; returns what came out and when.
     #[derive(Clone, Copy)]
     enum Ev {
         Down(Direction),
@@ -326,6 +374,8 @@ mod tests {
         Up(Direction),
     }
 
+    /// Feeds `Arrows` a script of (milliseconds, event), ticking every 10 ms
+    /// as the player's loop does; returns what came out and when.
     fn run(releases: bool, script: &[(u64, Ev)], until: u64) -> Vec<(u64, Command)> {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
@@ -363,40 +413,39 @@ mod tests {
         v
     }
 
-    fn commands(seen: &[(u64, Command)]) -> Vec<Command> {
-        seen.iter().map(|&(_, c)| c).collect()
-    }
-
     #[test]
-    fn a_tap_without_release_reports_waits_out_the_repeat_delay() {
+    fn a_short_press_without_release_reports_waits_out_the_repeat_delay() {
         let seen = run(false, &[(0, Ev::Down(Forward))], 1000);
         assert_eq!(seen, vec![(700, Next)]);
     }
 
     #[test]
-    fn a_hold_without_release_reports_scrubs_until_the_repeats_stop() {
-        let seen = run(false, &held(Forward, 0, 1500, 375, 90), 2500);
-        assert_eq!(commands(&seen), vec![Scrub(Forward), ScrubEnd]);
-        // Two repeats in: the press and its first repeat cannot yet tell.
-        assert_eq!(seen[0].0, 470);
-        // The last repeat is at 1455; the end follows the release gap.
-        assert_eq!(seen[1].0, 1710);
+    fn a_long_press_without_release_reports_scrubs_once_past_750_ms() {
+        // Confirmed by the first repeat after the mark, at 825.
+        let seen = run(false, &held(Back, 0, 3000, 375, 90), 4000);
+        assert_eq!(seen, vec![(830, Scrub(Back))]);
+    }
+
+    #[test]
+    fn a_key_held_under_750_ms_is_a_short_press() {
+        // Repeats at 375, 465, 555, 645; let go before 750.
+        let seen = run(false, &held(Forward, 0, 700, 375, 90), 1500);
+        assert_eq!(seen, vec![(900, Next)]);
     }
 
     #[test]
     fn a_double_tap_is_two_steps() {
         let seen = run(false, &[(0, Ev::Down(Back)), (300, Ev::Down(Back))], 1500);
-        assert_eq!(commands(&seen), vec![Previous, Previous]);
+        assert_eq!(seen, vec![(1000, Previous), (1000, Previous)]);
     }
 
     #[test]
-    fn after_a_hold_taps_settle_sooner() {
-        let mut script = held(Back, 0, 1000, 375, 90);
-        script.push((2000, Ev::Down(Forward)));
-        let seen = run(false, &script, 3000);
-        assert_eq!(commands(&seen), vec![Scrub(Back), ScrubEnd, Next]);
+    fn after_a_held_key_short_presses_settle_sooner() {
+        let mut script = held(Back, 0, 2000, 375, 90);
+        script.push((3000, Ev::Down(Forward)));
+        let seen = run(false, &script, 4000);
         // 375 ms delay + 150 ms margin.
-        assert_eq!(seen[2].0, 2530);
+        assert_eq!(seen, vec![(830, Scrub(Back)), (3530, Next)]);
     }
 
     #[test]
@@ -410,9 +459,21 @@ mod tests {
     }
 
     #[test]
-    fn with_release_reports_a_tap_acts_on_release() {
+    fn a_terminal_that_promises_releases_and_sends_none_still_works() {
+        // Arrows start out not relying on releases, whatever the terminal
+        // said, so this is the auto-repeat path.
         let seen = run(
-            true,
+            false,
+            &[(0, Ev::Down(Forward)), (2000, Ev::Down(Back))],
+            3000,
+        );
+        assert_eq!(seen, vec![(700, Next), (2700, Previous)]);
+    }
+
+    #[test]
+    fn with_releases_a_short_press_acts_on_release() {
+        let seen = run(
+            false,
             &[(0, Ev::Down(Forward)), (120, Ev::Up(Forward))],
             1000,
         );
@@ -420,29 +481,32 @@ mod tests {
     }
 
     #[test]
-    fn with_release_reports_a_repeat_starts_the_hold_and_release_ends_it() {
+    fn once_releases_are_seen_a_key_down_750_ms_is_long_with_no_repeats() {
+        let script = [
+            (0, Ev::Down(Back)),
+            (100, Ev::Up(Back)),
+            (1000, Ev::Down(Forward)),
+            (3000, Ev::Up(Forward)),
+        ];
+        let seen = run(false, &script, 3500);
+        assert_eq!(seen, vec![(100, Previous), (1750, Scrub(Forward))]);
+    }
+
+    #[test]
+    fn with_releases_repeats_after_a_long_press_do_nothing() {
         let script = [
             (0, Ev::Down(Back)),
             (300, Ev::Repeat(Back)),
             (330, Ev::Repeat(Back)),
-            (900, Ev::Up(Back)),
+            (900, Ev::Repeat(Back)),
+            (1200, Ev::Up(Back)),
         ];
-        let seen = run(true, &script, 1500);
-        assert_eq!(seen, vec![(300, Scrub(Back)), (900, ScrubEnd)]);
+        let seen = run(true, &script, 2000);
+        assert_eq!(seen, vec![(750, Scrub(Back))]);
     }
 
     #[test]
-    fn with_release_reports_a_long_press_is_a_hold_even_without_repeats() {
-        let seen = run(
-            true,
-            &[(0, Ev::Down(Forward)), (1000, Ev::Up(Forward))],
-            1500,
-        );
-        assert_eq!(seen, vec![(400, Scrub(Forward)), (1000, ScrubEnd)]);
-    }
-
-    #[test]
-    fn another_key_settles_pending_taps_first() {
+    fn another_key_settles_pending_presses_first() {
         let mut arrows = Arrows::new(false);
         let mut out = Vec::new();
         arrows.press(Forward, false, Instant::now(), &mut out);

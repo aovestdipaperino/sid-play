@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.1 - 2026-12-10
+
+### Fixed
+
+- Next and previous did nothing in terminals that say they report key
+  releases but never send one (Warp among them): every press turned into a
+  fast-forward or rewind that never ended. Releases are now relied on only
+  once one has arrived.
+
+### Changed
+
+- Left and right: a short press (under 750 ms) changes song as before; a long
+  press now toggles rewind or fast-forward, which runs on after the key comes
+  up until a long press on the same arrow, a short press on either, or the
+  start or end of the song stops it. A long press on the other arrow turns it
+  round.
+
 ## 1.2.0 - 2026-12-10
 
 ### Changed

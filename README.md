@@ -75,21 +75,23 @@ gate and waveforms of each of the three voices, LED-style VU meters for the
 output (RMS with VU ballistics, and peak with a hold marker), and a seek groove
 along the bottom. With `--sink audio` the window lags the render by the output
 buffer, so it matches what you hear, and a volume bar appears under the seek
-groove. The up and down arrows change the volume in steps of 5%. Holding
-right fast-forwards and holding left rewinds, at 8 times normal speed for
-the first two seconds and 30 times after that; the song carries on from
-wherever the arrow is let go. A tap on right moves to the next song of a file
-with several (from the last, back to the first) and a tap on left to the
-previous one; as on a CD player, left goes back to the start of the song
-instead once it is more than three seconds in. Space pauses and resumes, and
-q, Esc or Ctrl-C stop the tune. The volume and pause act as the device pulls
-samples, and a seek or song change drops what is queued, so each is heard at
-once. Terminals that report key releases (kitty, WezTerm, Ghostty, foot,
-recent iTerm2, the Windows console) act on a tap as soon as the key comes up.
-Others, Terminal.app among them, only send repeated presses while a key is
-held, so a tap is acted on once no repeat has followed it: 0.7 s at first,
-and soon after the keyboard's own repeat delay once a hold has shown what that
-is. The window needs a terminal
+groove. The up and down arrows change the volume in steps of 5%. A short
+press on right (under 750 ms) moves to the next song of a file with several
+(from the last, back to the first) and on left to the previous one; as on a
+CD player, left goes back to the start of the song instead once it is more
+than three seconds in. A long press on right starts fast-forwarding and on
+left rewinding, at 8 times normal speed for two seconds and 30 times after
+that; it keeps going after the key comes up, until another long press on the
+same arrow, a short press on either, or the start or end of the song stops it
+(a long press on the other arrow turns it round). Space pauses and resumes,
+and q, Esc or Ctrl-C stop the tune. The volume and pause act as the device
+pulls samples, and a seek or song change drops what is queued, so each is
+heard at once. A short press is acted on as soon as the key comes up in
+terminals that report releases (kitty, WezTerm, Ghostty, foot, the Windows
+console). Elsewhere, Terminal.app and Warp among them, only repeated presses
+show a key is held, so a short press is acted on once no repeat has followed
+it: 0.7 s at first, and soon after the keyboard's own repeat delay once a long
+press has shown what that is. The window needs a terminal
 at least 72 columns wide. `--quiet` turns it off.
 
 ## The crates
